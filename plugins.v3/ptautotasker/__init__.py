@@ -36,7 +36,7 @@ class PTAutoTasker(_PluginBase):
     # 插件图标
     plugin_icon = "signin.png"
     # 插件版本
-    plugin_version = "1.2.8"
+    plugin_version = "1.2.9"
     # 插件作者
     plugin_author = "tmzg0000"
     # 作者主页
@@ -367,7 +367,7 @@ class PTAutoTasker(_PluginBase):
 
             self.update_config(payload)
         # 周期运行
-        elif self._cron:
+        elif self._enabled and self._cron:
             logger.info(f"站点周期任务服务启动，周期：{self._cron}")
             self._scheduler.add_job(func=self.__do_tasks,
                                     trigger=CronTrigger.from_crontab(self._cron),
