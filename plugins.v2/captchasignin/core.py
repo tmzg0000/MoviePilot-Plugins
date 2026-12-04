@@ -1327,6 +1327,7 @@ class LocalBrowserSigner:
                     if stream is not None:
                         stream.close()
         confirmed = None
+        callback_result = None
         completed = None
         stage = "启动浏览器"
         for line in output.splitlines():
@@ -1339,6 +1340,8 @@ class LocalBrowserSigner:
                 result = SignResult(value["status"], value["message"]) if value else None
                 if result and result.status in {"success", "already"}:
                     confirmed = result
+                if stage == "签到及广告处理结束":
+                    callback_result = result
                 if stage == "完成":
                     completed = result
                 self._report(stage, result)
@@ -1348,11 +1351,15 @@ class LocalBrowserSigner:
             message = "本地浏览器整体超时（%s），已终止本次浏览器进程" % stage
             if confirmed:
                 return SignResult(confirmed.status, confirmed.message + "；" + message + "；魔力到账未核实")
+            if callback_result:
+                return SignResult(callback_result.status, callback_result.message + "；" + message)
             return SignResult("failed", message + "；签到结果未确认")
         if completed and (completed.status in {"success", "already"} or not confirmed):
             return completed
         if confirmed:
             return SignResult(confirmed.status, confirmed.message + "；浏览器异常退出，魔力到账未核实")
+        if callback_result:
+            return SignResult(callback_result.status, callback_result.message + "；浏览器异常退出")
         return SignResult("failed", "本地浏览器未返回有效签到结果；未转交云端 Browserless")
 
 
