@@ -936,25 +936,31 @@ class LocalBrowserSigner:
         return html
 
     @staticmethod
-    def _piggo_locked(url: str) -> bool:
-        return urllib.parse.urlsplit(url).path.rstrip("/") == "/locked"
-
-    @staticmethod
     def _piggo_route(url: str) -> str:
         return urllib.parse.urlsplit(url).path.rstrip("/") or "/"
 
-    def _piggo_redirect_result(self, url: str) -> SignResult:
+    def _piggo_auth_page(self, url: str) -> str:
         route = self._piggo_route(url)
         if route in {"/login", "/login.php", "/signin", "/signin.php"}:
-            return SignResult("failed", "猪猪跳转到登录页，请更新 MoviePilot 站点中的猪猪 Cookie")
+            return "login"
+        return "locked" if route == "/locked" else ""
+
+    def _piggo_redirect_result(self, url: str) -> SignResult:
+        route = self._piggo_route(url)
+        if self._piggo_auth_page(url) == "login":
+            return SignResult("failed", "猪猪跳转到登录页，请填写猪猪站点账号和密码或更新 MoviePilot 中的猪猪 Cookie")
         if route == "/locked":
             return SignResult("failed", "猪猪返回密码验证页，请检查站点账号和密码")
         if route in {"/", "/index.php"}:
             return SignResult("failed", "猪猪跳转到站点首页，未能进入签到日历")
         return SignResult("failed", "猪猪跳转到其他站内页面，未能确认签到")
 
-    def _unlock_piggo(self, page: Any, target: str, site: Mapping[str, Any], budget: int) -> Optional[SignResult]:
+    def _submit_piggo_auth(self, page: Any, target: str, site: Mapping[str, Any], budget: int) -> Optional[SignResult]:
+        auth_page = self._piggo_auth_page(str(page.url))
+        account = str(site.get("piggo_username") or "").strip()
         password = str(site.get("piggo_password") or "")
+        if auth_page == "login" and not (account and password):
+            return self._piggo_redirect_result(str(page.url))
         if not password:
             return SignResult("failed", "猪猪要求密码验证，请在插件的猪猪站点设置中填写站点密码")
         if urllib.parse.urlsplit(target).scheme != "https":
@@ -963,23 +969,33 @@ class LocalBrowserSigner:
             field = page.locator("input[type='password']:visible").first
             field.wait_for(state="visible", timeout=10000)
             same_origin_url(target, str(page.url))
-            if not self._piggo_locked(str(page.url)):
+            if self._piggo_auth_page(str(page.url)) != auth_page:
                 return None
+            form_action = field.evaluate("(input) => input.form?.action || ''", timeout=5000)
+            if isinstance(form_action, str) and form_action:
+                same_origin_url(target, form_action)
             account_field = page.locator(
                 ":is(input[autocomplete='username'], input[type='email'], input[name='username'], "
                 "input[name='account'], input[name='email'], input[name='login'], input[name='uid'], "
-                "form:has(input[type='password']) input[type='text']):visible"
+                "form:has(input[type='password']) input:is([type='text'], :not([type]))):visible"
             ).first
             if account_field.is_visible():
-                account = str(site.get("piggo_username") or "").strip()
                 if not account:
                     return SignResult("failed", "猪猪要求账号验证，请在插件的猪猪站点设置中填写站点账号")
                 account_field.fill(account, timeout=5000)
+            elif auth_page == "login":
+                return SignResult("failed", "猪猪登录页未找到账号输入框")
+            same_origin_url(target, str(page.url))
+            if self._piggo_auth_page(str(page.url)) != auth_page:
+                return None
             field.fill(password, timeout=5000)
             submit = page.get_by_role("button", name=re.compile(
                 r"^(?:解锁|验证|确认|提交|继续|验证密码|确认解锁|登录|登入|Unlock|Verify|Log in|Sign in)$", re.I
             )).first
             if submit.is_visible():
+                submit_action = submit.get_attribute("formaction", timeout=3000)
+                if isinstance(submit_action, str) and submit_action:
+                    same_origin_url(target, urllib.parse.urljoin(str(page.url), submit_action))
                 submit.click(timeout=8000)
             else:
                 field.press("Enter", timeout=8000)
@@ -987,10 +1003,11 @@ class LocalBrowserSigner:
             return SignResult("failed", "猪猪账号密码验证表单提交失败")
         for _ in range(budget):
             same_origin_url(target, str(page.url))
-            if not self._piggo_locked(str(page.url)):
+            if self._piggo_auth_page(str(page.url)) != auth_page:
                 return None
             page.wait_for_timeout(1000)
-        return SignResult("failed", "猪猪仍停留在密码验证页，请检查站点账号和密码，或在浏览器完成页面验证")
+        stage = "登录页" if auth_page == "login" else "密码验证页"
+        return SignResult("failed", f"猪猪仍停留在{stage}，请检查站点账号和密码，或在浏览器完成页面验证")
 
     def _piggo_ad_url(self, page: Any, target: str, selector: str) -> str:
         try:
@@ -1040,16 +1057,17 @@ class LocalBrowserSigner:
             return self._sign_isolated(site, rule, options)
         base = str(site.get("url") or "")
         cookie = str(site.get("cookie") or "").strip()
-        if not base or not cookie:
-            return SignResult("failed", "站点地址或 Cookie 为空")
         piggo = normalize_host(base) == "piggo.me"
+        can_login = piggo and bool(str(site.get("piggo_username") or "").strip() and site.get("piggo_password"))
+        if not base or (not cookie and not can_login):
+            return SignResult("failed", "站点地址或 Cookie 为空")
         if piggo:
             base = "https://piggo.me"
         target = target_url(base, str(rule["path"]))
         try:
             parsed_cookie = SimpleCookie()
             parsed_cookie.load(cookie)
-            if not parsed_cookie:
+            if cookie and not parsed_cookie:
                 raise ValueError("empty cookies")
             origin = urllib.parse.urlsplit(base)
             cookie_url = urllib.parse.urlunsplit((origin.scheme, origin.netloc, "/", "", ""))
@@ -1074,26 +1092,43 @@ class LocalBrowserSigner:
                     pass
             return self._open_ad(page, result, ad_url)
 
+        submitted = set()
+
+        def authenticate(page: Any, html: str) -> tuple[str, Optional[SignResult]]:
+            while html and not self._challenge(html):
+                auth_page = self._piggo_auth_page(str(page.url))
+                if not auth_page:
+                    break
+                if auth_page in submitted:
+                    return html, self._piggo_redirect_result(str(page.url))
+                submitted.add(auth_page)
+                blocked = self._submit_piggo_auth(page, target, site, budget)
+                if blocked:
+                    return html, blocked
+                html = self._wait_page(page, target, budget, passive=True)
+                same_origin_url(target, str(page.url))
+                if (html and not self._challenge(html) and not self._piggo_auth_page(str(page.url))
+                        and self._piggo_route(str(page.url)) != "/calendar"):
+                    page.goto(target, wait_until="domcontentloaded", timeout=15000)
+                    html = self._wait_page(page, target, budget, passive=True)
+                    same_origin_url(target, str(page.url))
+            return html, None
+
         def callback(page: Any) -> SignResult:
             # Seed the browser jar before navigation, so challenge cookies can
             # evolve normally instead of being masked by a fixed Cookie header.
-            page.context.add_cookies(browser_cookies)
+            if browser_cookies:
+                page.context.add_cookies(browser_cookies)
             try:
                 page.goto(target, wait_until="domcontentloaded", timeout=30000)
             except Exception:
                 pass  # A navigation timeout can still leave a usable document.
             before = self._wait_page(page, target, budget, passive=calendar)
             same_origin_url(target, str(page.url))
-            if calendar and before and not self._challenge(before) and self._piggo_locked(str(page.url)):
-                blocked = self._unlock_piggo(page, target, site, budget)
+            if calendar:
+                before, blocked = authenticate(page, before)
                 if blocked:
                     return blocked
-                before = self._wait_page(page, target, budget, passive=True)
-                same_origin_url(target, str(page.url))
-                if before and not self._challenge(before) and self._piggo_route(str(page.url)) != "/calendar":
-                    page.goto(target, wait_until="domcontentloaded", timeout=15000)
-                    before = self._wait_page(page, target, budget, passive=True)
-                    same_origin_url(target, str(page.url))
             if not before or self._challenge(before):
                 return SignResult("failed", "本地浏览器仍处于安全验证或异地登录确认页面，请在浏览器完成验证")
             if calendar and self._piggo_route(str(page.url)) != "/calendar":
@@ -1107,7 +1142,7 @@ class LocalBrowserSigner:
             selector = str(rule.get("submit_selector") or "input[type='submit'], button")
             text = str(rule.get("submit_text") or "").strip()
             if calendar:
-                result = self._sign_piggo_calendar(page, target, rule, budget)
+                result = self._sign_piggo_calendar(page, target, rule, budget, authenticate)
                 return confirmed_result(page, result, ad_url) if result.status in {"success", "already"} else result
             # Find the smallest visible exact-text control first. Use actual
             # Playwright clicks so a native click/navigation handler can run.
@@ -1149,7 +1184,8 @@ class LocalBrowserSigner:
         except Exception:
             return SignResult("failed", "MP 本地浏览器运行失败；未转交云端 Browserless")
 
-    def _sign_piggo_calendar(self, page: Any, target: str, rule: Mapping[str, Any], budget: int) -> SignResult:
+    def _sign_piggo_calendar(self, page: Any, target: str, rule: Mapping[str, Any], budget: int,
+                             authenticate: Any) -> SignResult:
         label = str(rule.get("submit_text") or "签到")
         name = re.compile(r"^" + re.escape(label) + r"(?:\s*·\s*\+\s*\d+(?:,\d{3})*)?$")
         button = page.get_by_role("button", name=name).first
@@ -1167,15 +1203,22 @@ class LocalBrowserSigner:
             if self._challenge(html) or verification.is_visible():
                 return SignResult("failed", "猪猪日历打开后仍需安全验证，请在浏览器完成验证")
             status = classify(html, rule)
-            if status.message == "Cookie 无效或已过期":
-                return status
             route = self._piggo_route(str(page.url))
             if route == "/calendar":
+                if status.message == "Cookie 无效或已过期":
+                    return status
                 if status.status in {"success", "already"}:
                     return SignResult(status.status, "本地浏览器：已确认今日签到")
                 if page.get_by_role("button", name="上一月", exact=True).is_visible():
                     return SignResult("failed", "猪猪日历已加载，但未显示今日签到按钮")
                 return SignResult("failed", "猪猪到达日历网址，但日历界面未加载完成")
+            if attempt == 0 and self._piggo_auth_page(str(page.url)):
+                html, blocked = authenticate(page, html)
+                if blocked:
+                    return blocked
+                if not html or self._challenge(html):
+                    return SignResult("failed", "猪猪登录后仍需安全验证，请在浏览器完成验证")
+                continue
             if attempt == 0 and route in {"/", "/index.php"}:
                 self._report("猪猪跳转到站点首页，重新打开日历")
                 try:

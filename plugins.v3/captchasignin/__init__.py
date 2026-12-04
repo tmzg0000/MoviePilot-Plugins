@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.9"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -163,7 +163,8 @@ class CaptchaSignIn(_PluginBase):
                  "func": self.run_sign_in, "kwargs": {}}]
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        sites = [site for site in SiteOper().list_order_by_pri() if getattr(site, "cookie", None)]
+        sites = [site for site in SiteOper().list_order_by_pri()
+                 if getattr(site, "cookie", None) or normalize_host(str(site.url or "")) == "piggo.me"]
         options = [{"title": site.name, "value": site.id} for site in sites]
         defaults = self._config()
         try:
@@ -202,7 +203,7 @@ class CaptchaSignIn(_PluginBase):
                 {"component": "span", "text": "，在 API Key 区域复制 Token 后填入。"},
             ]},
             row(field("VSelect", "site_ids", "签到站点", items=options, multiple=True, chips=True,
-                      hint="选择后自动显示下方对应站点的设置；仅显示已保存 Cookie 的站点。", **{"persistent-hint": True})),
+                      hint="选择后自动显示下方对应站点的设置；显示已保存 Cookie 的站点，以及支持账号密码登录的猪猪。", **{"persistent-hint": True})),
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact",
              "text": "图片验证码优先使用 MP 系统 OCR，失败后 Browserless 兜底；天空支持专用 HTTP/OCR。农场仅直连；猪猪使用 MP 本地浏览器。彩虹岛固定使用加密题库、只点不会，以今天已经签过到了确认完成。"}},
             {"component": "VCardTitle", "text": "站点设置列表"},
