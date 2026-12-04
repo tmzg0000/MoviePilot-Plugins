@@ -939,6 +939,20 @@ class LocalBrowserSigner:
     def _piggo_locked(url: str) -> bool:
         return urllib.parse.urlsplit(url).path.rstrip("/") == "/locked"
 
+    @staticmethod
+    def _piggo_route(url: str) -> str:
+        return urllib.parse.urlsplit(url).path.rstrip("/") or "/"
+
+    def _piggo_redirect_result(self, url: str) -> SignResult:
+        route = self._piggo_route(url)
+        if route in {"/login", "/login.php", "/signin", "/signin.php"}:
+            return SignResult("failed", "猪猪跳转到登录页，请更新 MoviePilot 站点中的猪猪 Cookie")
+        if route == "/locked":
+            return SignResult("failed", "猪猪返回密码验证页，请检查站点账号和密码")
+        if route in {"/", "/index.php"}:
+            return SignResult("failed", "猪猪跳转到站点首页，未能进入签到日历")
+        return SignResult("failed", "猪猪跳转到其他站内页面，未能确认签到")
+
     def _unlock_piggo(self, page: Any, target: str, site: Mapping[str, Any], budget: int) -> Optional[SignResult]:
         password = str(site.get("piggo_password") or "")
         if not password:
@@ -1076,15 +1090,14 @@ class LocalBrowserSigner:
                     return blocked
                 before = self._wait_page(page, target, budget, passive=True)
                 same_origin_url(target, str(page.url))
-                if before and not self._challenge(before) and urllib.parse.urlsplit(str(page.url)).path != "/calendar":
+                if before and not self._challenge(before) and self._piggo_route(str(page.url)) != "/calendar":
                     page.goto(target, wait_until="domcontentloaded", timeout=15000)
                     before = self._wait_page(page, target, budget, passive=True)
                     same_origin_url(target, str(page.url))
             if not before or self._challenge(before):
                 return SignResult("failed", "本地浏览器仍处于安全验证或异地登录确认页面，请在浏览器完成验证")
-            if calendar and urllib.parse.urlsplit(str(page.url)).path != "/calendar":
-                message = "猪猪仍停留在密码验证页" if self._piggo_locked(str(page.url)) else "猪猪浏览器未进入签到日历"
-                return SignResult("failed", message)
+            if calendar and self._piggo_route(str(page.url)) != "/calendar":
+                return self._piggo_redirect_result(str(page.url))
             ad_url = self._piggo_ad_url(page, target, ad_selector) if ad_selector else ""
             initial = classify(before, rule)
             if initial.status in {"success", "already"}:
@@ -1142,29 +1155,35 @@ class LocalBrowserSigner:
         button = page.get_by_role("button", name=name).first
         verification = page.get_by_role("button", name="取消人机验证", exact=True)
         self._report("等待猪猪日历签到按钮")
-        try:
-            button.wait_for(state="visible", timeout=max(10, budget) * 1000)
-        except Exception:
-            same_origin_url(target, str(page.url))
+        for attempt in range(2):
+            try:
+                button.wait_for(state="visible", timeout=max(10, budget) * 1000 if attempt == 0 else 10000)
+                same_origin_url(target, str(page.url))
+                if self._piggo_route(str(page.url)) == "/calendar":
+                    break
+            except Exception:
+                same_origin_url(target, str(page.url))
             html = page.content()
             if self._challenge(html) or verification.is_visible():
                 return SignResult("failed", "猪猪日历打开后仍需安全验证，请在浏览器完成验证")
-            if self._piggo_locked(str(page.url)):
-                return SignResult("failed", "等待签到按钮时，猪猪返回了密码验证页")
             status = classify(html, rule)
             if status.message == "Cookie 无效或已过期":
                 return status
-            if urllib.parse.urlsplit(str(page.url)).path != "/calendar":
-                return SignResult("failed", "等待签到按钮时，猪猪浏览器已离开签到日历")
-            if status.status in {"success", "already"}:
-                return SignResult(status.status, "本地浏览器：已确认今日签到")
-            calendar_rendered = page.get_by_role("button", name="上一月", exact=True).is_visible()
-            if calendar_rendered:
-                return SignResult("failed", "猪猪日历已加载，但未显示今日签到按钮")
-            return SignResult("failed", "猪猪到达日历网址，但日历界面未加载完成")
-        same_origin_url(target, str(page.url))
-        if urllib.parse.urlsplit(str(page.url)).path != "/calendar":
-            return SignResult("failed", "猪猪浏览器已离开签到日历")
+            route = self._piggo_route(str(page.url))
+            if route == "/calendar":
+                if status.status in {"success", "already"}:
+                    return SignResult(status.status, "本地浏览器：已确认今日签到")
+                if page.get_by_role("button", name="上一月", exact=True).is_visible():
+                    return SignResult("failed", "猪猪日历已加载，但未显示今日签到按钮")
+                return SignResult("failed", "猪猪到达日历网址，但日历界面未加载完成")
+            if attempt == 0 and route in {"/", "/index.php"}:
+                self._report("猪猪跳转到站点首页，重新打开日历")
+                try:
+                    page.goto(target, wait_until="domcontentloaded", timeout=10000)
+                except Exception:
+                    pass  # A navigation timeout can still leave a usable document.
+                continue
+            return self._piggo_redirect_result(str(page.url))
         self._report("已找到猪猪今日签到按钮")
         try:
             button.click(timeout=5000)
@@ -1178,8 +1197,8 @@ class LocalBrowserSigner:
                 break
             blocked = self._challenge(html) or verification.is_visible()
             if not blocked:
-                if urllib.parse.urlsplit(str(page.url)).path != "/calendar":
-                    return SignResult("failed", "猪猪浏览器已离开签到日历，未确认成功")
+                if self._piggo_route(str(page.url)) != "/calendar":
+                    return self._piggo_redirect_result(str(page.url))
                 status = classify(html, rule).status
                 if status in {"success", "already"}:
                     return SignResult(status, "本地浏览器：签到已确认")
