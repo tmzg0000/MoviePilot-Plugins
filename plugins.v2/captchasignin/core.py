@@ -1140,24 +1140,37 @@ class LocalBrowserSigner:
         label = str(rule.get("submit_text") or "签到")
         name = re.compile(r"^" + re.escape(label) + r"(?:\s*·\s*\+\s*\d+(?:,\d{3})*)?$")
         button = page.get_by_role("button", name=name).first
+        verification = page.get_by_role("button", name="取消人机验证", exact=True)
+        self._report("等待猪猪日历签到按钮")
         try:
-            button.wait_for(state="visible", timeout=10000)
+            button.wait_for(state="visible", timeout=max(10, budget) * 1000)
         except Exception:
             same_origin_url(target, str(page.url))
-            if urllib.parse.urlsplit(str(page.url)).path == "/calendar":
-                status = classify(page.content(), rule).status
-                if status in {"success", "already"}:
-                    return SignResult(status, "本地浏览器：已确认今日签到")
-            return SignResult("failed", "猪猪签到日历未找到今日签到按钮")
+            html = page.content()
+            if self._challenge(html) or verification.is_visible():
+                return SignResult("failed", "猪猪日历打开后仍需安全验证，请在浏览器完成验证")
+            if self._piggo_locked(str(page.url)):
+                return SignResult("failed", "等待签到按钮时，猪猪返回了密码验证页")
+            status = classify(html, rule)
+            if status.message == "Cookie 无效或已过期":
+                return status
+            if urllib.parse.urlsplit(str(page.url)).path != "/calendar":
+                return SignResult("failed", "等待签到按钮时，猪猪浏览器已离开签到日历")
+            if status.status in {"success", "already"}:
+                return SignResult(status.status, "本地浏览器：已确认今日签到")
+            calendar_rendered = page.get_by_role("button", name="上一月", exact=True).is_visible()
+            if calendar_rendered:
+                return SignResult("failed", "猪猪日历已加载，但未显示今日签到按钮")
+            return SignResult("failed", "猪猪到达日历网址，但日历界面未加载完成")
         same_origin_url(target, str(page.url))
         if urllib.parse.urlsplit(str(page.url)).path != "/calendar":
             return SignResult("failed", "猪猪浏览器已离开签到日历")
+        self._report("已找到猪猪今日签到按钮")
         try:
             button.click(timeout=5000)
         except Exception:
             pass  # The click may have been delivered before the page changed.
 
-        verification = page.get_by_role("button", name="取消人机验证", exact=True)
         blocked = False
         for _ in range(budget):
             html = self._wait_page(page, target, 1, passive=True)
