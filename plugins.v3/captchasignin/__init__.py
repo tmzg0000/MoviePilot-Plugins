@@ -25,7 +25,7 @@ except ImportError:  # MoviePilot V2
 
 from app.schemas import NotificationType
 
-from .core import DEFAULT_BROWSERLESS_URL, BrowserlessSigner, HttpSigner, HybridSigner, LocalBrowserSigner, SignResult, parse_rules, resolve_rule, site_state_key, target_url
+from .core import DEFAULT_BROWSERLESS_URL, BrowserlessSigner, HttpSigner, HybridSigner, LocalBrowserSigner, SignResult, normalize_host, parse_rules, resolve_rule, site_state_key, target_url
 from .chd import ChdSigner
 from .vault import bank_problem, unlock
 
@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.5"
+    plugin_version = "3.0.6"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -83,7 +83,7 @@ class CaptchaSignIn(_PluginBase):
         tokens = [line.strip() for line in self._browserless_tokens.splitlines() if line.strip()]
         self._browserless_tokens = "\n".join(tokens)
         self._site_options = {key: value for key, value in config.items()
-                              if re.fullmatch(r"site_\d+_(mode|token|button_source|button_text|success_source|success_text)", key)}
+                              if re.fullmatch(r"site_\d+_(mode|token|button_source|button_text|success_source|success_text|piggo_username|piggo_password)", key)}
         # Migrate old groups by the token value so their original assignment
         # survives compaction of empty slots and duplicate group tokens.
         for group in groups:
@@ -204,7 +204,7 @@ class CaptchaSignIn(_PluginBase):
             row(field("VSelect", "site_ids", "签到站点", items=options, multiple=True, chips=True,
                       hint="选择后自动显示下方对应站点的设置；仅显示已保存 Cookie 的站点。", **{"persistent-hint": True})),
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact",
-             "text": "图片验证码优先使用 MP 系统 OCR，失败后 Browserless 兜底；天空支持专用 HTTP/OCR。农场仅直连；猪猪默认使用 MP 本地浏览器。彩虹岛固定使用加密题库、只点不会，以今天已经签过到了确认完成。"}},
+             "text": "图片验证码优先使用 MP 系统 OCR，失败后 Browserless 兜底；天空支持专用 HTTP/OCR。农场仅直连；猪猪使用 MP 本地浏览器。彩虹岛固定使用加密题库、只点不会，以今天已经签过到了确认完成。"}},
             {"component": "VCardTitle", "text": "站点设置列表"},
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal",
              "show": "{{ !(site_ids || []).length }}", "text": "请先在上方选择签到站点。"}},
@@ -232,10 +232,11 @@ class CaptchaSignIn(_PluginBase):
             farm = rule["mode"] == "farm"
             chd = rule["mode"] == "chd"
             fixed = farm or chd
+            piggo = normalize_host(str(site.url or "")) == "piggo.me"
             for suffix, value in {"mode": rule["mode"], "token": 0, "button_source": "default", "button_text": "",
                                   "success_source": "default", "success_text": ""}.items():
                 defaults.setdefault(prefix + suffix, value)
-            if fixed:
+            if fixed or piggo:
                 defaults[prefix + "mode"] = rule["mode"]
                 defaults[prefix + "token"] = 0
             if chd:
@@ -246,7 +247,7 @@ class CaptchaSignIn(_PluginBase):
                 {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [
                     {"component": "div", "props": {"class": "text-body-2 font-weight-medium text-truncate", "title": str(site.name)}, "text": str(site.name)}]},
                 {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
-                    field("VSelect", prefix + "mode", "模式", items=mode_items, disabled=fixed, **compact)]},
+                    field("VSelect", prefix + "mode", "模式", items=mode_items, disabled=fixed or piggo, **compact)]},
                 {"component": "VCol", "props": {"cols": 6, "md": 2}, "content": [
                     field("VSelect", prefix + "token", "Token", items=token_items,
                           disabled="{{ ['farm', 'local_browser', 'chd'].includes(%smode) }}" % prefix, **compact)]},
@@ -256,6 +257,14 @@ class CaptchaSignIn(_PluginBase):
                     field("VSelect", prefix + "success_source", "成功文字确认", items=[{"title": "今天已经签过到了", "value": "default"}] if chd else choice_items, disabled=chd, **compact)]},
             ]}
             details = []
+            if piggo:
+                defaults.setdefault(prefix + "piggo_username", "")
+                defaults.setdefault(prefix + "piggo_password", "")
+                details.append(row(
+                    field("VTextField", prefix + "piggo_username", "猪猪站点账号", autocomplete="off", **compact),
+                    field("VTextField", prefix + "piggo_password", "猪猪站点密码",
+                          type="password", autocomplete="off", **compact),
+                ))
             if not fixed:
                 details.append({"component": "VRow", "props": {"dense": True, "show": "{{ %sbutton_source === 'custom' }}" % prefix},
                     "content": [{"component": "VCol", "props": {"cols": 12}, "content": [
@@ -488,6 +497,10 @@ class CaptchaSignIn(_PluginBase):
         try:
             rule = resolve_rule(info, rules, self._site_options)
             sign_url = target_url(sign_url, str(rule["path"]), rule.get("route_fragment"))
+            if rule["mode"] == "local_browser" and normalize_host(str(info.get("url") or "")) == "piggo.me":
+                prefix = f"site_{info['id']}_"
+                for key in ("piggo_username", "piggo_password"):
+                    info[key] = str(self._site_options.get(prefix + key) or "")
             outcome: SignResult = signer.sign(info, rule)
         except ValueError as error:
             outcome = SignResult("failed", str(error))
