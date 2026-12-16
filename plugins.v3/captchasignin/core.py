@@ -22,7 +22,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 
 DEFAULT_RULES: Dict[str, Dict[str, Any]] = {
@@ -380,7 +380,26 @@ def _trigger_script(selector: str) -> str:
     })()""" % selector_json
 
 
-def build_query(rule: Mapping[str, Any], user_agent: Optional[str] = None) -> str:
+def _browserless_page_state(alias: str) -> str:
+    script = r"""(() => {
+      const hash = location.hash.split('?')[0];
+      const route = /^#\/[a-z/-]*$/i.test(hash) ? hash : '';
+      const isCheckIn = route === '#/user/growth' &&
+        new URLSearchParams(location.hash.split('?')[1]).get('tab') === 'checkIn';
+      const path = /^[a-z/-]+$/i.test(location.pathname) ? location.pathname : '';
+      const visible = (element) => element && element.getClientRects().length > 0 &&
+        getComputedStyle(element).visibility === 'visible';
+      const loginForm = Array.from(document.forms).some((form) =>
+        visible(form.querySelector('input[autocomplete~="username"]')) &&
+        visible(form.querySelector('input[type="password"]')));
+      return JSON.stringify({route: path ? path + route + (isCheckIn ? '?tab=checkIn' : '') : null,
+                             loginForm});
+    })()"""
+    return f"{alias}:evaluate(content:{json.dumps(script)}){{value}}"
+
+
+def build_query(rule: Mapping[str, Any], user_agent: Optional[str] = None, *,
+                page_diagnostics: bool = False) -> str:
     """Build one BrowserQL operation for a site check-in.
 
     Browserless recommends automatic captcha detection for Cloudflare and
@@ -421,20 +440,25 @@ def build_query(rule: Mapping[str, Any], user_agent: Optional[str] = None) -> st
       %s
       %s
       %s
+      %s
       waitAfter:waitForTimeout(time:$wait){time}
       response:evaluate(content:"JSON.stringify(window.__captchasignin_response || null)"){value}
       %s
       after:html{html}
+      %s
     }""" % (variable_suffix, set_user_agent,
               "edge:solve(timeout:$solveTimeout){found solved time}" if image else "",
               "trigger:evaluate(content:$trigger){value}\n      waitForTrigger:waitForTimeout(time:$triggerWait){time}" if triggered_image else "",
+              _browserless_page_state("beforeState") if page_diagnostics else "",
               "altcha:click(selector:$altchaSelector){selector time}" if altcha else "",
               solve,
               "submit:click(selector:$selector){selector time}" if native_click else "submit:evaluate(content:$submit){value}",
-              "verify:goto(url:$verifyUrl,waitUntil:domContentLoaded){status}\n      verifyPage:html{html}" if verifies_success else "")
+              "verify:goto(url:$verifyUrl,waitUntil:domContentLoaded){status}\n      verifyPage:html{html}" if verifies_success else "",
+              _browserless_page_state("finalState") if page_diagnostics else "")
 
 
-def build_preflight_query(user_agent: Optional[str] = None, wait: int = 2000) -> str:
+def build_preflight_query(user_agent: Optional[str] = None, wait: int = 2000, *,
+                          page_diagnostics: bool = False) -> str:
     """Read the page before a solver can fail on an absent post-sign-in CAPTCHA."""
     set_user_agent = "userAgent(userAgent:$userAgent){time}" if user_agent else ""
     user_agent_variable = " $userAgent:String!" if user_agent else ""
@@ -444,7 +468,9 @@ def build_preflight_query(user_agent: Optional[str] = None, wait: int = 2000) ->
       goto(url:$url,waitUntil:domContentLoaded){status}
       waitForTimeout(time:%s){time}
       before:html{html}
-    }""" % (user_agent_variable, set_user_agent, max(1000, min(int(wait), 15000)))
+      %s
+    }""" % (user_agent_variable, set_user_agent, max(1000, min(int(wait), 15000)),
+              _browserless_page_state("finalState") if page_diagnostics else "")
 
 
 def page_text(html: str) -> str:
@@ -501,9 +527,11 @@ def classify_ajax_response(value: Any, rule: Mapping[str, Any]) -> Optional[Sign
 
 
 class BrowserlessSigner:
-    def __init__(self, address: str, token: str, timeout: int = 100):
+    def __init__(self, address: str, token: str, timeout: int = 100, *,
+                 diagnostic_log: Optional[Callable[[str], None]] = None):
         self.endpoint = bql_endpoint(address, token)
         self.timeout = max(15, min(int(timeout), 300))
+        self.diagnostic_log = diagnostic_log
 
     def sign(self, site: Mapping[str, Any], rule: Mapping[str, Any]) -> SignResult:
         if rule["mode"] in {"farm", "local_browser"}:
@@ -517,6 +545,7 @@ class BrowserlessSigner:
         if not cookies:
             return SignResult("failed", "站点 Cookie 格式无效")
         user_agent = str(site.get("ua") or "").strip()
+        page_diagnostics = self.diagnostic_log is not None and normalize_host(target) == "yemapt.org"
         # Always inspect the page before interacting.  A site may remove its
         # action button after either a successful sign-in or an already-signed
         # state; both must be terminal results, regardless of sign-in mode.
@@ -525,7 +554,10 @@ class BrowserlessSigner:
         if user_agent:
             preflight_variables["userAgent"] = user_agent
         preflight_wait = max(1000, min(int(rule.get("preflight_wait") or 2000), 15000))
-        preflight = self._request(preflight_variables, "CheckInPreflight", build_preflight_query(user_agent, preflight_wait))
+        preflight = self._request(
+            preflight_variables, "CheckInPreflight",
+            build_preflight_query(user_agent, preflight_wait, page_diagnostics=page_diagnostics),
+        )
         if isinstance(preflight, SignResult):
             return preflight
         preflight_html = str((preflight.get("before") or {}).get("html") or "")
@@ -557,7 +589,7 @@ class BrowserlessSigner:
             variables["verifyUrl"] = target_url(base_url, str(rule["verify_success_path"]))
         if user_agent:
             variables["userAgent"] = user_agent
-        data = self._request(variables, "CheckIn", build_query(rule, user_agent))
+        data = self._request(variables, "CheckIn", build_query(rule, user_agent, page_diagnostics=page_diagnostics))
         if isinstance(data, SignResult):
             return data
         ajax_result = classify_ajax_response((data.get("response") or {}).get("value"), rule)
@@ -594,6 +626,32 @@ class BrowserlessSigner:
                 return before
         return result
 
+    def _log_page_states(self, variables: Mapping[str, Any], operation: str, data: Mapping[str, Any]) -> None:
+        log = self.diagnostic_log
+        if log is None or normalize_host(str(variables.get("url") or "")) != "yemapt.org":
+            return
+        phases = [("finalState", "预检")] if operation == "CheckInPreflight" else [
+            ("beforeState", "提交前"), ("finalState", "最终"),
+        ]
+        for field, phase in phases:
+            evaluation = data.get(field)
+            encoded = evaluation.get("value") if isinstance(evaluation, Mapping) else None
+            try:
+                state = json.loads(encoded) if isinstance(encoded, str) else encoded
+            except ValueError:
+                state = None
+            if not isinstance(state, Mapping):
+                log(f"YemaPT Browserless 诊断｜{phase}｜页面状态未返回")
+                continue
+            route = state.get("route")
+            if not isinstance(route, str) or not re.fullmatch(
+                r"/[a-z/-]{0,100}(?:#/[a-z/-]{0,100})?(?:\?tab=checkIn)?", route, re.I,
+            ):
+                route = "未知"
+            has_form = state.get("loginForm")
+            login_form = {True: "有", False: "无"}[has_form] if isinstance(has_form, bool) else "未知"
+            log(f"YemaPT Browserless 诊断｜{phase}｜路由 {route}｜登录表单 {login_form}")
+
     def _request(self, variables: Mapping[str, Any], operation: str, query: str) -> Any:
         payload = json.dumps({"query": query, "operationName": operation, "variables": variables}).encode()
         request = urllib.request.Request(self.endpoint, data=payload, headers={"Content-Type": "application/json"}, method="POST")
@@ -601,16 +659,20 @@ class BrowserlessSigner:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 value = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            self._log_page_states(variables, operation, {})
             return SignResult("failed", "Browserless HTTP %s" % exc.code)
         except (urllib.error.URLError, TimeoutError, ValueError):
+            self._log_page_states(variables, operation, {})
             return SignResult("failed", "Browserless 请求失败或响应格式异常")
+        data = value.get("data") or {}
+        self._log_page_states(variables, operation, data)
         errors = value.get("errors") or []
         if errors:
             message = str(errors[0].get("message") or "未知错误")
             if "waiting for page navigation" in message.lower():
                 return SignResult("failed", "Browserless 页面导航超时；请检查该站是否可由当前 Browserless 节点访问")
             return SignResult("failed", "Browserless 执行失败：" + message)
-        return value.get("data") or {}
+        return data
 
 
 class AttendancePage(HTMLParser):

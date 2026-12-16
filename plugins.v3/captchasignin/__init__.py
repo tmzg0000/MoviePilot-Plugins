@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.10"
+    plugin_version = "3.0.11"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -457,9 +457,13 @@ class CaptchaSignIn(_PluginBase):
         direct = HttpSigner(self._recognize_captcha, proxies=getattr(settings, "PROXY", None))
         local = LocalBrowserSigner(proxies=getattr(settings, "PROXY", None),
                                    progress=lambda stage, result: logger.info("验证码站点签到：本地浏览器阶段 %s", stage))
-        return HybridSigner(direct, lambda: BrowserlessSigner(self._browserless_url, token)
-                            if token and self._browserless_url else None, local=local,
-                            chd=ChdSigner(direct, self._unlock_key, self._reserve_chd))
+        return HybridSigner(
+            direct,
+            lambda: BrowserlessSigner(self._browserless_url, token, diagnostic_log=logger.info)
+            if token and self._browserless_url else None,
+            local=local,
+            chd=ChdSigner(direct, self._unlock_key, self._reserve_chd),
+        )
 
     def _reserve_chd(self, site: Dict[str, Any]) -> bool:
         # Persist before sending, and serialize overlapping scheduled/manual jobs.
