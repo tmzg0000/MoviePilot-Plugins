@@ -376,6 +376,25 @@ def _altcha_submit_script(rule: Mapping[str, Any]) -> str:
     })()""" % (payload, submit)
 
 
+def _yema_check_in_submit_script(rule: Mapping[str, Any]) -> str:
+    return r"""(async () => {
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline) {
+        const payload = document.querySelector(%s);
+        const button = [...document.querySelectorAll(%s)].find(node =>
+          !node.disabled && node.getAttribute("aria-disabled") !== "true" &&
+          node.getClientRects().length && node.textContent.replace(/\s/g, "") === %s);
+        if (payload?.value.trim() && button) {
+          button.click();
+          return true;
+        }
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      return false;
+    })()""" % (json.dumps(rule["altcha_payload_selector"]), json.dumps(rule["submit_selector"]),
+                 json.dumps(str(rule["submit_text"]).replace(" ", "")))
+
+
 def _trigger_script(selector: str) -> str:
     selector_json = json.dumps(selector)
     return """(() => { const trigger = document.querySelector(%s);
@@ -622,7 +641,7 @@ def _yema_login_script(username: str, password: str) -> str:
     })()""" % (json.dumps(username), json.dumps(password))
 
 
-def _yema_session_script() -> str:
+def _yema_session_script(on_authenticated: str = "") -> str:
     return """(async () => {
       if (location.origin !== "https://www.yemapt.org") return false;
       try {
@@ -630,9 +649,11 @@ def _yema_session_script() -> str:
           credentials:"same-origin", redirect:"error", headers:{Accept:"application/json"},
           signal:AbortSignal.timeout(7000)
         });
-        return response.ok && (await response.json()).success === true;
+        if (!response.ok || (await response.json()).success !== true) return false;
+        %s
+        return true;
       } catch { return false; }
-    })()"""
+    })()""" % on_authenticated
 
 
 class _NoBrowserlessRedirect(urllib.request.HTTPRedirectHandler):
@@ -655,33 +676,25 @@ class BrowserlessSigner:
         target = target_url(YEMA_ORIGIN if yema else base_url, str(rule["path"]), rule.get("route_fragment"))
         user_agent = str(site.get("ua") or "").strip()
         session_variables: Dict[str, Any] = {"userAgent": user_agent} if user_agent else {}
-        endpoint = None
         if yema:
-            try:
-                same_origin_url(YEMA_ORIGIN, target)
-                if urllib.parse.urlparse(target).netloc != urllib.parse.urlparse(YEMA_ORIGIN).netloc:
-                    raise ValueError()
-            except ValueError:
-                return SignResult("failed", "YemaPT 签到地址必须使用 https://www.yemapt.org/")
-            preflight = self._login_yema(site, target, reconnect=True)
-            if not isinstance(preflight, SignResult):
-                endpoint = self._reconnect_endpoint((preflight.get("reconnect") or {}).get("browserQLEndpoint"))
-        else:
-            cookie = str(site.get("cookie") or "").strip()
-            if not base_url or not cookie:
-                return SignResult("failed", "站点地址或 Cookie 为空")
-            cookies = cookie_objects(cookie, target)
-            if not cookies:
-                return SignResult("failed", "站点 Cookie 格式无效")
-            session_variables["cookies"] = cookies
-            preflight_target = (
-                target_url(base_url, str(rule["preflight_path"])) if rule.get("preflight_path") else target
-            )
-            preflight_wait = max(1000, min(int(rule.get("preflight_wait") or 2000), 15000))
-            preflight = self._request(
-                {**session_variables, "url": preflight_target}, "CheckInPreflight",
-                build_preflight_query(user_agent, preflight_wait),
-            )
+            if target != YEMA_ORIGIN + "/#/user/growth?tab=checkIn":
+                return SignResult("failed", "YemaPT 签到地址必须使用站点的成长中心签到页")
+            return self._sign_yema(site, target, rule)
+        cookie = str(site.get("cookie") or "").strip()
+        if not base_url or not cookie:
+            return SignResult("failed", "站点地址或 Cookie 为空")
+        cookies = cookie_objects(cookie, target)
+        if not cookies:
+            return SignResult("failed", "站点 Cookie 格式无效")
+        session_variables["cookies"] = cookies
+        preflight_target = (
+            target_url(base_url, str(rule["preflight_path"])) if rule.get("preflight_path") else target
+        )
+        preflight_wait = max(1000, min(int(rule.get("preflight_wait") or 2000), 15000))
+        preflight = self._request(
+            {**session_variables, "url": preflight_target}, "CheckInPreflight",
+            build_preflight_query(user_agent, preflight_wait),
+        )
         if isinstance(preflight, SignResult):
             return preflight
         preflight_html = str((preflight.get("before") or {}).get("html") or "")
@@ -692,8 +705,6 @@ class BrowserlessSigner:
         initial = classify(preflight_html, rule)
         if initial.status in {"already", "success"}:
             return initial
-        if yema and not endpoint:
-            return SignResult("failed", "Browserless 未返回同源的 YemaPT 会话续接地址")
         submit_method = str(rule.get("submit_method") or "click")
         variables = {**session_variables, "url": target, "beforeWait": 2000, "wait": int(rule.get("wait") or 3500)}
         if submit_method == "click":
@@ -713,15 +724,9 @@ class BrowserlessSigner:
             variables.update({"captchaSelector": rule["captcha_selector"], "captchaInputSelector": rule["captcha_input_selector"]})
         if rule.get("verify_success_path"):
             variables["verifyUrl"] = target_url(base_url, str(rule["verify_success_path"]))
-        query = build_query(rule, user_agent, page_diagnostics=yema, inject_cookies=not yema)
-        data = (self._request(variables, "CheckIn", query, endpoint=endpoint)
-                if endpoint else self._request(variables, "CheckIn", query))
+        data = self._request(variables, "CheckIn", build_query(rule, user_agent))
         if isinstance(data, SignResult):
             return data
-        if yema:
-            state = self._evaluation_object(data.get("finalState") or {})
-            if state.get("route") == "/#/user/login" and state.get("loginForm") is True:
-                return SignResult("failed", "YemaPT 签到前网页会话失效，需要重新登录")
         ajax_result = classify_ajax_response((data.get("response") or {}).get("value"), rule)
         if rule.get("verify_success_path"):
             if (data.get("verify") or {}).get("status") not in range(200, 400):
@@ -765,23 +770,28 @@ class BrowserlessSigner:
             return {}
         return data if isinstance(data, Mapping) else {}
 
-    def _reconnect_endpoint(self, returned_url: Any) -> Optional[str]:
-        if not isinstance(returned_url, str):
-            return None
-        original = urllib.parse.urlsplit(self.endpoint)
-        try:
-            resumed = urllib.parse.urlsplit(same_origin_url(self.endpoint, returned_url))
-        except ValueError:
-            return None
-        cloud_path = re.fullmatch(r"/e/[A-Za-z0-9_-]+/(?:chromium|chrome|edge|stealth)/bql/[A-Za-z0-9_-]+", resumed.path)
-        if not resumed.path.startswith(original.path.rstrip("/") + "/") and not cloud_path:
-            return None
-        token = dict(urllib.parse.parse_qsl(original.query)).get("token", "")
-        query = urllib.parse.urlencode({"token": token})
-        return urllib.parse.urlunsplit(resumed._replace(query=query, fragment=""))
+    def _sign_yema(self, site: Mapping[str, Any], target: str, rule: Mapping[str, Any]) -> SignResult:
+        data = self._login_yema(site, target, sign_rule=rule)
+        if isinstance(data, SignResult):
+            return data
+        if (data.get("before") or {}).get("value") in (True, "true"):
+            return SignResult("already", "YemaPT 今日已签到")
+        run = data.get("checkIn") or {}
+        submitted = (run.get("submit") or {}).get("value") in (True, "true")
+        confirmed = (run.get("after") or {}).get("value") in (True, "true")
+        if self.diagnostic_log is not None:
+            altcha = "已点击" if run.get("altcha") else "未确认点击"
+            self.diagnostic_log(f"YemaPT 签到诊断｜ALTCHA {altcha}｜已点击签到按钮 {submitted}｜今日已签到 {confirmed}")
+        if confirmed:
+            return SignResult("success", "YemaPT 今日签到已确认")
+        if submitted:
+            return SignResult("failed", "YemaPT 已点击签到按钮，页面未确认今日签到")
+        if run.get("altcha"):
+            return SignResult("failed", "YemaPT 签到验证未完成或签到按钮未启用")
+        return SignResult("failed", "YemaPT 已登录，未能点击签到页 ALTCHA")
 
     def _login_yema(self, site: Mapping[str, Any], target: str, *,
-                    reconnect: bool) -> Any:
+                    sign_rule: Optional[Mapping[str, Any]] = None) -> Any:
         username = str(site.get("yema_username") or "").strip()
         password = str(site.get("yema_password") or "")
         if not username or not password:
@@ -801,19 +811,56 @@ class BrowserlessSigner:
             variables["userAgent"] = user_agent
         agent_arg = " $userAgent:String!" if user_agent else ""
         agent_mutation = "userAgent(userAgent:$userAgent){time}" if user_agent else ""
-        after_login = 'reconnect(timeout:30000){browserQLEndpoint}' if reconnect else ""
-        snapshot = "before:html{html}" if reconnect else ""
-        query = f"""mutation YemaLogin($url:String! $loginUrl:String! $login:String!{agent_arg}) {{
+        sign_args = ""
+        sign_mutations = ""
+        wait = 5000
+        if sign_rule is not None:
+            panel = '[role="tabpanel"][id$="-panel-checkIn"]'
+            checkbox = f"{panel} {sign_rule['altcha_checkbox_selector']}"
+            scoped_rule = {
+                **sign_rule,
+                "submit_selector": f"{panel} {sign_rule['submit_selector']}",
+                "altcha_payload_selector": f"{panel} {sign_rule['altcha_payload_selector']}",
+            }
+            keywords = [*sign_rule.get("already_keywords", []), *sign_rule.get("success_keywords", [])]
+            signed = r"""(() => {
+              const text = (document.querySelector(%s)?.innerText || "").replace(/[\s:：]/g, "");
+              return %s.some(word => text.includes(word.replace(/[\s:：]/g, "")));
+            })()""" % (json.dumps(panel), json.dumps(keywords))
+            variables.update({
+                "checkbox": checkbox,
+                "submit": _yema_check_in_submit_script(scoped_rule),
+                "afterWait": int(sign_rule.get("wait") or 5000),
+                "signed": signed,
+            })
+            sign_args = " $checkbox:String! $submit:String! $afterWait:Float! $signed:String!"
+            wait = max(1000, min(int(sign_rule.get("preflight_wait") or 8000), 15000))
+            sign_mutations = f"""
+              before:evaluate(content:$signed){{value}}
+              checkIn:if(selector:"html[data-captchasignin-ready]"){{
+                altcha:click(selector:$checkbox,timeout:12000){{time}}
+                submit:evaluate(content:$submit){{value}}
+                waitAfter:waitForTimeout(time:$afterWait){{time}}
+                after:evaluate(content:$signed){{value}}
+              }}
+            """
+            ready = f"""if (location.href === {json.dumps(target)} && !({signed}) &&
+              !document.querySelector('form:has(input[autocomplete="current-password"])') &&
+              document.querySelector({json.dumps(checkbox)})) {{
+                document.documentElement.setAttribute("data-captchasignin-ready", "");
+              }}"""
+        else:
+            ready = ""
+        query = f"""mutation YemaLogin($url:String! $loginUrl:String! $login:String!{agent_arg}{sign_args}) {{
           {agent_mutation}
           loginPage:goto(url:$loginUrl,waitUntil:domContentLoaded){{status}}
           loginAltcha:click(selector:"form:has(input[autocomplete='current-password']) altcha-widget input[type='checkbox']",timeout:12000){{time}}
           login:evaluate(content:$login){{value}}
           goto(url:$url,waitUntil:domContentLoaded){{status}}
-          waitForTimeout(time:5000){{time}}
-          verified:evaluate(content:{json.dumps(_yema_session_script())}){{value}}
+          waitForTimeout(time:{wait}){{time}}
+          verified:evaluate(content:{json.dumps(_yema_session_script(ready))}){{value}}
           {_browserless_page_state("finalState")}
-          {snapshot}
-          {after_login}
+          {sign_mutations}
         }}"""
         data = self._request(variables, "YemaLogin", query, endpoint=endpoint)
         if isinstance(data, SignResult):
@@ -863,7 +910,7 @@ class BrowserlessSigner:
     def probe_yema_session(self, site: Mapping[str, Any]) -> str:
         rule = DEFAULT_RULES["yemapt.org"]
         target = target_url(YEMA_ORIGIN, rule["path"], rule["route_fragment"])
-        result = self._login_yema(site, target, reconnect=False)
+        result = self._login_yema(site, target)
         return result.message if isinstance(result, SignResult) else "账号登录成功，网页会话已验证"
 
     def _log_page_states(self, variables: Mapping[str, Any], operation: str, data: Mapping[str, Any]) -> None:
