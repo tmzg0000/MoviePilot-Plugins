@@ -729,10 +729,11 @@ class BrowserlessSigner:
             resumed = urllib.parse.urlsplit(same_origin_url(self.endpoint, returned_url))
         except ValueError:
             return None
-        if not resumed.path.startswith(original.path.rstrip("/") + "/"):
+        cloud_path = re.fullmatch(r"/e/[A-Za-z0-9_-]+/(?:chromium|chrome|edge|stealth)/bql/[A-Za-z0-9_-]+", resumed.path)
+        if not resumed.path.startswith(original.path.rstrip("/") + "/") and not cloud_path:
             return None
         token = dict(urllib.parse.parse_qsl(original.query)).get("token", "")
-        query = urllib.parse.urlencode({"token": token, "record": "false", "replay": "false"})
+        query = urllib.parse.urlencode({"token": token})
         return urllib.parse.urlunsplit(resumed._replace(query=query, fragment=""))
 
     def _login_yema(self, site: Mapping[str, Any], target: str, *,
@@ -745,8 +746,10 @@ class BrowserlessSigner:
         if parsed.scheme != "https":
             return SignResult("failed", "YemaPT 账号登录需要 HTTPS Browserless 地址")
         parameters = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
-        parameters.pop("profile", None)
-        parameters.update(record="false", replay="false")
+        # Browserless leaves recording off by default. Keep password requests
+        # free of both recording switches and incompatible profile settings.
+        for name in ("profile", "record", "replay"):
+            parameters.pop(name, None)
         endpoint = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(parameters)))
         user_agent = str(site.get("ua") or "").strip()
         variables = {"url": target, "loginUrl": YEMA_LOGIN_URL, "login": _yema_login_script(username, password)}
@@ -812,6 +815,29 @@ class BrowserlessSigner:
             login_form = {True: "有", False: "无"}[has_form] if isinstance(has_form, bool) else "未知"
             log(f"YemaPT Browserless 诊断｜{phase}｜路由 {route}｜登录表单 {login_form}")
 
+    def _yema_bad_request(self, response: urllib.error.HTTPError) -> str:
+        try:
+            error_body = response.read(4096).decode("utf-8", errors="replace").lower()
+        except OSError:
+            error_body = ""
+        # The provider can echo the login mutation, including credentials. Log
+        # only a fixed category and an independently validated request ID.
+        categories = (
+            (r"\brecord(?:ing)?\b|\breplay\b", "录制参数"),
+            (r"\b(?:token|api key)\b", "Token 或账户权限"),
+            (r"\btimeout\b", "会话超时参数"),
+            (r"graphql|mutation|variable|syntax|payload|json", "BrowserQL 请求格式"),
+        )
+        cause = next((label for pattern, label in categories if re.search(pattern, error_body)),
+                     "服务未提供可识别的错误类别")
+        headers = response.headers or {}
+        request_id = headers.get("x-request-id") or headers.get("x-browserless-request-id") or ""
+        suffix = f"｜请求 ID {request_id}" if re.fullmatch(r"[a-fA-F0-9-]{12,64}", request_id) else ""
+        message = f"Browserless HTTP 400，账号登录请求被拒绝｜{cause}{suffix}"
+        if self.diagnostic_log is not None:
+            self.diagnostic_log(f"YemaPT Browserless 诊断｜{message}")
+        return message
+
     def _request(self, variables: Mapping[str, Any], operation: str, query: str, *,
                  endpoint: Optional[str] = None) -> Any:
         payload = json.dumps({"query": query, "operationName": operation, "variables": variables}).encode()
@@ -823,6 +849,9 @@ class BrowserlessSigner:
             with open_url(request, timeout=self.timeout) as response:
                 value = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            with exc:
+                if operation == "YemaLogin" and exc.code == 400:
+                    return SignResult("failed", self._yema_bad_request(exc))
             self._log_page_states(variables, operation, {})
             return SignResult("failed", "Browserless HTTP %s" % exc.code)
         except (urllib.error.URLError, TimeoutError, ValueError):
