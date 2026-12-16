@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.12"
+    plugin_version = "3.0.13"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -83,7 +83,7 @@ class CaptchaSignIn(_PluginBase):
         tokens = [line.strip() for line in self._browserless_tokens.splitlines() if line.strip()]
         self._browserless_tokens = "\n".join(tokens)
         self._site_options = {key: value for key, value in config.items()
-                              if re.fullmatch(r"site_\d+_(mode|token|button_source|button_text|success_source|success_text|piggo_username|piggo_password)", key)}
+                              if re.fullmatch(r"site_\d+_(mode|token|button_source|button_text|success_source|success_text|piggo_username|piggo_password|browserless_profile)", key)}
         # Migrate old groups by the token value so their original assignment
         # survives compaction of empty slots and duplicate group tokens.
         for group in groups:
@@ -169,7 +169,7 @@ class CaptchaSignIn(_PluginBase):
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         sites = [site for site in SiteOper().list_order_by_pri()
-                 if getattr(site, "cookie", None) or normalize_host(str(site.url or "")) == "piggo.me"]
+                 if getattr(site, "cookie", None) or normalize_host(str(site.url or "")) in {"piggo.me", "yemapt.org"}]
         options = [{"title": site.name, "value": site.id} for site in sites]
         defaults = self._config()
         try:
@@ -209,7 +209,7 @@ class CaptchaSignIn(_PluginBase):
                 {"component": "span", "text": "，在 API Key 区域复制 Token 后填入。"},
             ]},
             row(field("VSelect", "site_ids", "签到站点", items=options, multiple=True, chips=True,
-                      hint="选择后自动显示下方对应站点的设置；显示已保存 Cookie 的站点，以及支持账号密码登录的猪猪。", **{"persistent-hint": True})),
+                      hint="选择后自动显示下方对应站点的设置；显示已保存 Cookie 的站点，以及支持独立登录的猪猪和 YemaPT。", **{"persistent-hint": True})),
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact",
              "text": "图片验证码优先使用 MP 系统 OCR，失败后 Browserless 兜底；天空支持专用 HTTP/OCR。农场仅直连；猪猪使用 MP 本地浏览器。彩虹岛固定使用加密题库、只点不会，以今天已经签过到了确认完成。"}},
             {"component": "VCardTitle", "text": "站点设置列表"},
@@ -264,6 +264,20 @@ class CaptchaSignIn(_PluginBase):
                     field("VSelect", prefix + "success_source", "成功文字确认", items=[{"title": "今天已经签过到了", "value": "default"}] if chd else choice_items, disabled=chd, **compact)]},
             ]}
             details = []
+            if normalize_host(str(site.url or "")) == "yemapt.org":
+                defaults.setdefault(prefix + "browserless_profile", "")
+                details.append(row(field(
+                    "VTextField", prefix + "browserless_profile", "YemaPT Browserless Profile",
+                    placeholder="例如 yemapt-signin", autocomplete="off", maxlength=255,
+                    hint="在 Browserless 的 Authenticated Profiles 手动登录并保存，填写名称并选择同一 Token。",
+                    **{"persistent-hint": True},
+                )))
+                details.append({
+                    "component": "a",
+                    "props": {"href": "https://www.browserless.io/account/profiles",
+                              "target": "_blank", "rel": "noopener noreferrer"},
+                    "text": "打开 Browserless Profiles",
+                })
             if piggo:
                 defaults.setdefault(prefix + "piggo_username", "")
                 defaults.setdefault(prefix + "piggo_password", "")
@@ -440,8 +454,10 @@ class CaptchaSignIn(_PluginBase):
     def _run_sites(self, sites: List[Tuple[Any, str]], rules: Dict[str, Dict[str, Any]]) -> List[Dict[str, str]]:
         results = [None] * len(sites)
         with ThreadPoolExecutor(max_workers=min(self._concurrency, len(sites))) as executor:
-            futures = {executor.submit(self._sign_one, site, rules, self._make_signer(token)): index
-                       for index, (site, token) in enumerate(sites)}
+            futures = {
+                executor.submit(self._sign_one, site, rules, self._make_signer(token, self._yema_profile(site))): index
+                for index, (site, token) in enumerate(sites)
+            }
             for future in as_completed(futures):
                 result = future.result()
                 results[futures[future]] = result
@@ -470,24 +486,31 @@ class CaptchaSignIn(_PluginBase):
             logger.info("YemaPT 会话诊断：需选择 YemaPT 并配置 Browserless Token")
             return
         data = self._site_dict(site)
-        http = HttpSigner(None, proxies=getattr(settings, "PROXY", None))
-        logger.info("YemaPT 会话诊断｜MoviePilot 直连｜%s", http.probe_yema_session(data))
+        profile = self._yema_profile(site)
+        if not profile:
+            http = HttpSigner(None, proxies=getattr(settings, "PROXY", None))
+            logger.info("YemaPT 会话诊断｜MoviePilot 直连｜%s", http.probe_yema_session(data))
         try:
             browser = BrowserlessSigner(self._browserless_url, self._site_tokens[site.id],
-                                        timeout=60, diagnostic_log=logger.info)
+                                        timeout=60, diagnostic_log=logger.info, profile=profile)
         except ValueError:
             logger.info("YemaPT 会话诊断：Browserless 地址配置无效")
             return
         logger.info("YemaPT 会话诊断｜Browserless｜%s", browser.probe_yema_session(data))
 
-    def _make_signer(self, token: str) -> HybridSigner:
+    def _yema_profile(self, site: Any) -> str:
+        if normalize_host(str(getattr(site, "url", "") or "")) != "yemapt.org":
+            return ""
+        return str(self._site_options.get(f"site_{site.id}_browserless_profile") or "").strip()
+
+    def _make_signer(self, token: str, profile: str = "") -> HybridSigner:
         from app.core.config import settings
         direct = HttpSigner(self._recognize_captcha, proxies=getattr(settings, "PROXY", None))
         local = LocalBrowserSigner(proxies=getattr(settings, "PROXY", None),
                                    progress=lambda stage, result: logger.info("验证码站点签到：本地浏览器阶段 %s", stage))
         return HybridSigner(
             direct,
-            lambda: BrowserlessSigner(self._browserless_url, token, diagnostic_log=logger.info)
+            lambda: BrowserlessSigner(self._browserless_url, token, diagnostic_log=logger.info, profile=profile)
             if token and self._browserless_url else None,
             local=local,
             chd=ChdSigner(direct, self._unlock_key, self._reserve_chd),
@@ -534,7 +557,10 @@ class CaptchaSignIn(_PluginBase):
                 prefix = f"site_{info['id']}_"
                 for key in ("piggo_username", "piggo_password"):
                     info[key] = str(self._site_options.get(prefix + key) or "")
-            outcome: SignResult = signer.sign(info, rule)
+            if self._yema_profile(site) and rule["mode"] != "altcha":
+                outcome = SignResult("failed", "使用 YemaPT Browserless Profile 时，签到模式须为 Altcha 验证")
+            else:
+                outcome = signer.sign(info, rule)
         except ValueError as error:
             outcome = SignResult("failed", str(error))
         except Exception:

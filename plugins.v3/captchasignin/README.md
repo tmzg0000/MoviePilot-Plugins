@@ -126,7 +126,9 @@ MoviePilot V2/V3 通用的 PT 自动签到插件，复用 MP 已保存的站点 
 
 `mode` 支持 `image`、`trigger_image`、`cloudflare`、`open_page`、`altcha`、`farm` 和 `local_browser`。图片及按钮选择器供 Browserless 使用；HTTP 路径只解析标准验证码表单。需要单独提交接口时，可配置同源 `http_post_path`，如 OpenCD 的 `/plugin_sign-in.php?cmd=signin`。
 
-YemaPT 使用 Hash 路由、Browserless 原生 Altcha 点击，并等待 `altchaPayload` 后提交。HDSky 的 Browserless 兜底会先打开签到弹窗，再识别图片并点击 “Let's Go”。慕雪阁通过“立即签到”按钮提交；LuckPT 支持领取后的确认对话框。
+**YemaPT 可复用 Browserless Authenticated Profile。** 在 [Browserless Profiles 控制台](https://www.browserless.io/account/profiles) 新建一个专用于 YemaPT 的 Profile，选择远程浏览器登录，打开 `https://www.yemapt.org/` 并登录后保存。在插件的 YemaPT 站点卡片填入 Profile 名称，选择创建该 Profile 所用的 Token，签到模式保持 Altcha 验证。可以勾选「保存后只诊断一次 YemaPT 网页会话」确认会话。
+
+YemaPT 的 Profile 模式由 Browserless 恢复网页会话，并使用 Hash 路由进入原有的 Altcha 签到流程。留空 Profile 名称可沿用站点 Cookie。会话失效时，在 Browserless 重新登录并刷新专用 Profile，或保存为新名称后更新插件配置。HDSky 的 Browserless 兜底会先打开签到弹窗，再识别图片并点击 “Let's Go”。慕雪阁通过“立即签到”按钮提交；LuckPT 支持领取后的确认对话框。
 
 ## 记录、重试与通知
 
