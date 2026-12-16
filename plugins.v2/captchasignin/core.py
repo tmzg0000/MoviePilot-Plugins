@@ -541,7 +541,9 @@ YEMA_LOGIN_UNVERIFIED = "YemaPT 未确认账号登录，请检查账号密码及
 
 
 def _yema_login_script(username: str, password: str) -> str:
-    return """(async () => {
+    return r"""(async () => {
+      let altcha = null, submittedForm = false, feedback = "none";
+      const report = (status) => JSON.stringify({status, altcha, submitted: submittedForm, feedback});
       const origin = "https://www.yemapt.org";
       const loginPage = () => location.origin === origin && location.hash.split("?")[0] === "#/user/login";
       const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -549,24 +551,25 @@ def _yema_login_script(username: str, password: str) -> str:
       const findPassword = () => document.querySelector('form input[autocomplete="current-password"]');
       const deadline = Date.now() + 9000;
       while (Date.now() < deadline && (!loginPage() || !findUser() || !findPassword())) await delay(200);
-      if (!loginPage()) return "unexpected-page";
+      if (!loginPage()) return report("unexpected-page");
       const user = findUser(), secret = findPassword(), form = secret?.form;
-      if (!user || user.form !== form || !form) return "missing-form";
+      if (!user || user.form !== form || !form) return report("missing-form");
       const needsVerification = () => Boolean(form.querySelector(
         'input[autocomplete="one-time-code"]:required, input[autocomplete="one-time-code"][aria-required="true"], .cf-turnstile'
       ));
-      if (needsVerification()) return "verification-required";
+      if (needsVerification()) return report("verification-required");
       const verifiedAltcha = () => Boolean(form.querySelector(
         'altcha-widget .altcha[data-state="verified"] input[name="altchaPayload"]'
       )?.value.trim());
       const altchaDeadline = Date.now() + 25000;
       while (loginPage() && !verifiedAltcha() && Date.now() < altchaDeadline) await delay(200);
-      if (!loginPage()) return "unexpected-page";
-      if (!verifiedAltcha()) return "login-altcha-unverified";
+      if (!loginPage()) return report("unexpected-page");
+      altcha = verifiedAltcha();
+      if (!altcha) return report("login-altcha-unverified");
       if (new URL(form.getAttribute("action") || location.href, location.href).origin !== origin)
-        return "unexpected-page";
+        return report("unexpected-page");
       if (!form.hasAttribute("method")) form.method = "post";
-      if (form.method.toLowerCase() !== "post") return "unexpected-page";
+      if (form.method.toLowerCase() !== "post") return report("unexpected-page");
       const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
       for (const [input, value] of [[user, %s], [secret, %s]]) {
         setValue.call(input, value);
@@ -576,13 +579,33 @@ def _yema_login_script(username: str, password: str) -> str:
       const submit = form.querySelector('button[type="submit"], input[type="submit"]');
       const ready = Date.now() + 3000;
       while (submit?.disabled && Date.now() < ready) await delay(100);
-      if (needsVerification()) return "verification-required";
-      if (!verifiedAltcha()) return "login-altcha-unverified";
-      if (!loginPage() || !form.checkValidity() || !submit || submit.disabled) return "blocked-form";
-      form.requestSubmit(submit);
+      if (needsVerification()) return report("verification-required");
+      altcha = verifiedAltcha();
+      if (!altcha) return report("login-altcha-unverified");
+      if (!loginPage() || !form.checkValidity() || !submit || submit.disabled) return report("blocked-form");
+      const readFeedback = () => {
+        const notes = [...document.querySelectorAll('[role="alert"], .ant-message-notice, .ant-notification-notice, .ant-form-item-explain-error')]
+          .map((node) => node.innerText || "").join(" ");
+        if (/两步验证|双重验证|一次性验证码|\bOTP\b|\b2FA\b/i.test(notes)) return "otp";
+        if (/验证码|ALTCHA|人机验证|captcha/i.test(notes)) return "captcha";
+        if (/账号.{0,12}密码|用户名.{0,12}错误|密码.{0,8}(错误|不正确)|invalid credentials|incorrect password/i.test(notes)) return "credentials";
+        if (/频繁|次数过多|稍后再试|too many attempts/i.test(notes)) return "rate";
+        if (/禁用|封禁|账号锁定|account (locked|disabled)/i.test(notes)) return "account";
+        return notes.trim() ? "other" : "none";
+      };
+      form.addEventListener("submit", () => { submittedForm = true; }, {capture: true, once: true});
+      try {
+        form.requestSubmit(submit);
+      } catch {
+        return report("blocked-form");
+      }
       const submitted = Date.now() + 9000;
-      while (loginPage() && !needsVerification() && Date.now() < submitted) await delay(200);
-      return loginPage() && needsVerification() ? "verification-required" : "submitted";
+      while (loginPage() && Date.now() < submitted) {
+        feedback = readFeedback();
+        if (feedback !== "none" || needsVerification()) break;
+        await delay(150);
+      }
+      return report(loginPage() && needsVerification() ? "verification-required" : "submitted");
     })()""" % (json.dumps(username), json.dumps(password))
 
 
@@ -782,7 +805,28 @@ class BrowserlessSigner:
         data = self._request(variables, "YemaLogin", query, endpoint=endpoint)
         if isinstance(data, SignResult):
             return data
-        login_state = (data.get("login") or {}).get("value")
+        login = self._evaluation_object(data.get("login") or {})
+        login_state = login.get("status")
+        reported_altcha = login.get("altcha")
+        altcha_label = "通过" if reported_altcha is True else "未通过" if reported_altcha is False else "未确认"
+        submitted = login.get("submitted")
+        submitted_label = "已触发表单提交" if submitted is True else "未触发表单提交" if submitted is False else "未确认"
+        feedback_code = login.get("feedback")
+        feedback = {
+            "otp": "提示两步验证或一次性验证码",
+            "captcha": "提示验证码或人机验证",
+            "credentials": "提示账号或密码错误",
+            "rate": "提示操作过于频繁",
+            "account": "提示账号禁用或锁定",
+            "other": "有提示，未识别错误类别",
+            "none": "未捕获站点提示",
+        }.get(feedback_code if isinstance(feedback_code, str) else "", "未返回")
+        if self.diagnostic_log is not None:
+            self.diagnostic_log(
+                f"YemaPT 登录诊断｜ALTCHA {altcha_label}｜账号密码 {submitted_label}｜站点反馈 {feedback}"
+            )
+        if not isinstance(login_state, str):
+            login_state = ""
         if login_state in {"login-altcha-unverified", '"login-altcha-unverified"'}:
             return SignResult("failed", "YemaPT 登录页 ALTCHA 未验证通过")
         if login_state in {"verification-required", '"verification-required"'}:
