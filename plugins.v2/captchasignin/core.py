@@ -553,9 +553,16 @@ def _yema_login_script(username: str, password: str) -> str:
       const user = findUser(), secret = findPassword(), form = secret?.form;
       if (!user || user.form !== form || !form) return "missing-form";
       const needsVerification = () => Boolean(form.querySelector(
-        'input[autocomplete="one-time-code"]:required, input[autocomplete="one-time-code"][aria-required="true"], altcha-widget, .cf-turnstile'
+        'input[autocomplete="one-time-code"]:required, input[autocomplete="one-time-code"][aria-required="true"], .cf-turnstile'
       ));
       if (needsVerification()) return "verification-required";
+      const verifiedAltcha = () => Boolean(form.querySelector(
+        'altcha-widget .altcha[data-state="verified"] input[name="altchaPayload"]'
+      )?.value.trim());
+      const altchaDeadline = Date.now() + 25000;
+      while (loginPage() && !verifiedAltcha() && Date.now() < altchaDeadline) await delay(200);
+      if (!loginPage()) return "unexpected-page";
+      if (!verifiedAltcha()) return "login-altcha-unverified";
       if (new URL(form.getAttribute("action") || location.href, location.href).origin !== origin)
         return "unexpected-page";
       if (!form.hasAttribute("method")) form.method = "post";
@@ -570,6 +577,7 @@ def _yema_login_script(username: str, password: str) -> str:
       const ready = Date.now() + 3000;
       while (submit?.disabled && Date.now() < ready) await delay(100);
       if (needsVerification()) return "verification-required";
+      if (!verifiedAltcha()) return "login-altcha-unverified";
       if (!loginPage() || !form.checkValidity() || !submit || submit.disabled) return "blocked-form";
       form.requestSubmit(submit);
       const submitted = Date.now() + 9000;
@@ -762,6 +770,7 @@ class BrowserlessSigner:
         query = f"""mutation YemaLogin($url:String! $loginUrl:String! $login:String!{agent_arg}) {{
           {agent_mutation}
           loginPage:goto(url:$loginUrl,waitUntil:domContentLoaded){{status}}
+          loginAltcha:click(selector:"form:has(input[autocomplete='current-password']) altcha-widget input[type='checkbox']",timeout:12000){{time}}
           login:evaluate(content:$login){{value}}
           goto(url:$url,waitUntil:domContentLoaded){{status}}
           waitForTimeout(time:5000){{time}}
@@ -774,6 +783,8 @@ class BrowserlessSigner:
         if isinstance(data, SignResult):
             return data
         login_state = (data.get("login") or {}).get("value")
+        if login_state in {"login-altcha-unverified", '"login-altcha-unverified"'}:
+            return SignResult("failed", "YemaPT 登录页 ALTCHA 未验证通过")
         if login_state in {"verification-required", '"verification-required"'}:
             return SignResult("failed", "YemaPT 登录需要额外验证码，请在站点确认登录验证要求")
         if login_state in {"missing-form", "unexpected-page", '"missing-form"', '"unexpected-page"'}:
@@ -862,7 +873,7 @@ class BrowserlessSigner:
         errors = value.get("errors") or []
         if errors:
             if operation == "YemaLogin":
-                if data.get("login") and data.get("verified"):
+                if data.get("login"):
                     return data
                 return SignResult("failed", "Browserless 执行 YemaPT 登录失败，未取得网页会话诊断")
             message = str(errors[0].get("message") or "未知错误")
