@@ -542,8 +542,8 @@ YEMA_LOGIN_UNVERIFIED = "YemaPT 未确认账号登录，请检查账号密码及
 
 def _yema_login_script(username: str, password: str) -> str:
     return r"""(async () => {
-      let altcha = null, submittedForm = false, feedback = "none";
-      const report = (status) => JSON.stringify({status, altcha, submitted: submittedForm, feedback});
+      let altcha = null, clickedLogin = false, submittedForm = false, feedback = "none";
+      const report = (status) => JSON.stringify({status, altcha, clicked: clickedLogin, submitted: submittedForm, feedback});
       const origin = "https://www.yemapt.org";
       const loginPage = () => location.origin === origin && location.hash.split("?")[0] === "#/user/login";
       const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -568,21 +568,29 @@ def _yema_login_script(username: str, password: str) -> str:
       if (!altcha) return report("login-altcha-unverified");
       if (new URL(form.getAttribute("action") || location.href, location.href).origin !== origin)
         return report("unexpected-page");
-      if (!form.hasAttribute("method")) form.method = "post";
-      if (form.method.toLowerCase() !== "post") return report("unexpected-page");
       const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
       for (const [input, value] of [[user, %s], [secret, %s]]) {
         setValue.call(input, value);
         input.dispatchEvent(new Event("input", {bubbles: true}));
         input.dispatchEvent(new Event("change", {bubbles: true}));
       }
-      const submit = form.querySelector('button[type="submit"], input[type="submit"]');
+      const submit = [...form.querySelectorAll("button")].find(
+        (button) => button.form === form && button.textContent.replace(/\s/g, "") === "登录"
+      ) || form.querySelector('button[type="submit"], input[type="submit"]');
       const ready = Date.now() + 3000;
       while (submit?.disabled && Date.now() < ready) await delay(100);
       if (needsVerification()) return report("verification-required");
       altcha = verifiedAltcha();
       if (!altcha) return report("login-altcha-unverified");
-      if (!loginPage() || !form.checkValidity() || !submit || submit.disabled) return report("blocked-form");
+      if (!loginPage() || !submit || submit.form !== form || submit.disabled) return report("blocked-form");
+      if (submit.type === "submit") {
+        const action = submit.getAttribute("formaction") || form.getAttribute("action") || location.href;
+        if (new URL(action, location.href).origin !== origin) return report("unexpected-page");
+        if (!form.hasAttribute("method")) form.method = "post";
+        if ((submit.getAttribute("formmethod") || form.method).toLowerCase() !== "post")
+          return report("unexpected-page");
+        if (!form.checkValidity()) return report("blocked-form");
+      }
       const readFeedback = () => {
         const notes = [...document.querySelectorAll('[role="alert"], .ant-message-notice, .ant-notification-notice, .ant-form-item-explain-error')]
           .map((node) => node.innerText || "").join(" ");
@@ -595,7 +603,12 @@ def _yema_login_script(username: str, password: str) -> str:
       };
       form.addEventListener("submit", () => { submittedForm = true; }, {capture: true, once: true});
       try {
-        form.requestSubmit(submit);
+        if (submit.type === "button") {
+          submit.click();
+          clickedLogin = true;
+        } else {
+          form.requestSubmit(submit);
+        }
       } catch {
         return report("blocked-form");
       }
@@ -810,7 +823,13 @@ class BrowserlessSigner:
         reported_altcha = login.get("altcha")
         altcha_label = "通过" if reported_altcha is True else "未通过" if reported_altcha is False else "未确认"
         submitted = login.get("submitted")
-        submitted_label = "已触发表单提交" if submitted is True else "未触发表单提交" if submitted is False else "未确认"
+        submitted_label = "未确认"
+        if submitted is True:
+            submitted_label = "已触发表单提交"
+        elif login.get("clicked") is True:
+            submitted_label = "已点击登录按钮，未观察到原生提交事件"
+        elif submitted is False:
+            submitted_label = "未触发表单提交"
         feedback_code = login.get("feedback")
         feedback = {
             "otp": "提示两步验证或一次性验证码",
