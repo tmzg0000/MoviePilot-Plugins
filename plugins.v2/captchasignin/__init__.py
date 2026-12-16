@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.13"
+    plugin_version = "3.0.14"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -83,7 +83,7 @@ class CaptchaSignIn(_PluginBase):
         tokens = [line.strip() for line in self._browserless_tokens.splitlines() if line.strip()]
         self._browserless_tokens = "\n".join(tokens)
         self._site_options = {key: value for key, value in config.items()
-                              if re.fullmatch(r"site_\d+_(mode|token|button_source|button_text|success_source|success_text|piggo_username|piggo_password|browserless_profile)", key)}
+                              if re.fullmatch(r"site_\d+_(mode|token|button_source|button_text|success_source|success_text|piggo_username|piggo_password|yema_username|yema_password)", key)}
         # Migrate old groups by the token value so their original assignment
         # survives compaction of empty slots and duplicate group tokens.
         for group in groups:
@@ -239,13 +239,17 @@ class CaptchaSignIn(_PluginBase):
             farm = rule["mode"] == "farm"
             chd = rule["mode"] == "chd"
             fixed = farm or chd
-            piggo = normalize_host(str(site.url or "")) == "piggo.me"
+            host = normalize_host(str(site.url or ""))
+            piggo = host == "piggo.me"
+            yema = host == "yemapt.org"
             for suffix, value in {"mode": rule["mode"], "token": 0, "button_source": "default", "button_text": "",
                                   "success_source": "default", "success_text": ""}.items():
                 defaults.setdefault(prefix + suffix, value)
             if fixed or piggo:
                 defaults[prefix + "mode"] = rule["mode"]
                 defaults[prefix + "token"] = 0
+            if yema:
+                defaults[prefix + "mode"] = "altcha"
             if chd:
                 defaults[prefix + "button_source"] = "default"
                 defaults[prefix + "success_source"] = "default"
@@ -254,7 +258,7 @@ class CaptchaSignIn(_PluginBase):
                 {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [
                     {"component": "div", "props": {"class": "text-body-2 font-weight-medium text-truncate", "title": str(site.name)}, "text": str(site.name)}]},
                 {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
-                    field("VSelect", prefix + "mode", "模式", items=mode_items, disabled=fixed or piggo, **compact)]},
+                    field("VSelect", prefix + "mode", "模式", items=mode_items, disabled=fixed or piggo or yema, **compact)]},
                 {"component": "VCol", "props": {"cols": 6, "md": 2}, "content": [
                     field("VSelect", prefix + "token", "Token", items=token_items,
                           disabled="{{ ['farm', 'local_browser', 'chd'].includes(%smode) }}" % prefix, **compact)]},
@@ -264,20 +268,16 @@ class CaptchaSignIn(_PluginBase):
                     field("VSelect", prefix + "success_source", "成功文字确认", items=[{"title": "今天已经签过到了", "value": "default"}] if chd else choice_items, disabled=chd, **compact)]},
             ]}
             details = []
-            if normalize_host(str(site.url or "")) == "yemapt.org":
-                defaults.setdefault(prefix + "browserless_profile", "")
-                details.append(row(field(
-                    "VTextField", prefix + "browserless_profile", "YemaPT Browserless Profile",
-                    placeholder="例如 yemapt-signin", autocomplete="off", maxlength=255,
-                    hint="在 Browserless 的 Authenticated Profiles 手动登录并保存，填写名称并选择同一 Token。",
-                    **{"persistent-hint": True},
-                )))
-                details.append({
-                    "component": "a",
-                    "props": {"href": "https://www.browserless.io/account/profiles",
-                              "target": "_blank", "rel": "noopener noreferrer"},
-                    "text": "打开 Browserless Profiles",
-                })
+            if yema:
+                defaults.setdefault(prefix + "yema_username", "")
+                defaults.setdefault(prefix + "yema_password", "")
+                required = "{{ (site_ids || []).map(String).includes('%s') }}" % site.id
+                details.append(row(
+                    field("VTextField", prefix + "yema_username", "YemaPT 站点账号",
+                          required=required, autocomplete="off", density="compact"),
+                    field("VTextField", prefix + "yema_password", "YemaPT 站点密码",
+                          type="password", required=required, autocomplete="off", density="compact"),
+                ))
             if piggo:
                 defaults.setdefault(prefix + "piggo_username", "")
                 defaults.setdefault(prefix + "piggo_password", "")
@@ -455,7 +455,7 @@ class CaptchaSignIn(_PluginBase):
         results = [None] * len(sites)
         with ThreadPoolExecutor(max_workers=min(self._concurrency, len(sites))) as executor:
             futures = {
-                executor.submit(self._sign_one, site, rules, self._make_signer(token, self._yema_profile(site))): index
+                executor.submit(self._sign_one, site, rules, self._make_signer(token)): index
                 for index, (site, token) in enumerate(sites)
             }
             for future in as_completed(futures):
@@ -475,8 +475,6 @@ class CaptchaSignIn(_PluginBase):
         self._save_results(latest + [result])
 
     def _probe_yema_session(self) -> None:
-        from app.core.config import settings
-
         if self._unlock_key is None:
             logger.info("YemaPT 会话诊断：请先解锁插件")
             return
@@ -486,31 +484,27 @@ class CaptchaSignIn(_PluginBase):
             logger.info("YemaPT 会话诊断：需选择 YemaPT 并配置 Browserless Token")
             return
         data = self._site_dict(site)
-        profile = self._yema_profile(site)
-        if not profile:
-            http = HttpSigner(None, proxies=getattr(settings, "PROXY", None))
-            logger.info("YemaPT 会话诊断｜MoviePilot 直连｜%s", http.probe_yema_session(data))
+        data.update(self._yema_credentials(site))
         try:
             browser = BrowserlessSigner(self._browserless_url, self._site_tokens[site.id],
-                                        timeout=60, diagnostic_log=logger.info, profile=profile)
+                                        timeout=60, diagnostic_log=logger.info)
         except ValueError:
             logger.info("YemaPT 会话诊断：Browserless 地址配置无效")
             return
         logger.info("YemaPT 会话诊断｜Browserless｜%s", browser.probe_yema_session(data))
 
-    def _yema_profile(self, site: Any) -> str:
-        if normalize_host(str(getattr(site, "url", "") or "")) != "yemapt.org":
-            return ""
-        return str(self._site_options.get(f"site_{site.id}_browserless_profile") or "").strip()
+    def _yema_credentials(self, site: Any) -> Dict[str, str]:
+        return {key: str(self._site_options.get(f"site_{site.id}_{key}") or "")
+                for key in ("yema_username", "yema_password")}
 
-    def _make_signer(self, token: str, profile: str = "") -> HybridSigner:
+    def _make_signer(self, token: str) -> HybridSigner:
         from app.core.config import settings
         direct = HttpSigner(self._recognize_captcha, proxies=getattr(settings, "PROXY", None))
         local = LocalBrowserSigner(proxies=getattr(settings, "PROXY", None),
                                    progress=lambda stage, result: logger.info("验证码站点签到：本地浏览器阶段 %s", stage))
         return HybridSigner(
             direct,
-            lambda: BrowserlessSigner(self._browserless_url, token, diagnostic_log=logger.info, profile=profile)
+            lambda: BrowserlessSigner(self._browserless_url, token, diagnostic_log=logger.info)
             if token and self._browserless_url else None,
             local=local,
             chd=ChdSigner(direct, self._unlock_key, self._reserve_chd),
@@ -557,10 +551,9 @@ class CaptchaSignIn(_PluginBase):
                 prefix = f"site_{info['id']}_"
                 for key in ("piggo_username", "piggo_password"):
                     info[key] = str(self._site_options.get(prefix + key) or "")
-            if self._yema_profile(site) and rule["mode"] != "altcha":
-                outcome = SignResult("failed", "使用 YemaPT Browserless Profile 时，签到模式须为 Altcha 验证")
-            else:
-                outcome = signer.sign(info, rule)
+            if normalize_host(str(info.get("url") or "")) == "yemapt.org":
+                info.update(self._yema_credentials(site))
+            outcome: SignResult = signer.sign(info, rule)
         except ValueError as error:
             outcome = SignResult("failed", str(error))
         except Exception:

@@ -198,6 +198,8 @@ def resolve_rule(site: Mapping[str, Any], custom_rules: Mapping[str, Mapping[str
     if host == "ptchdbits.co":
         return validate_rule(rule)
     rule.update(custom)
+    if host == "yemapt.org":
+        rule.update(mode="altcha", submit_method="altcha_click")
     # 1.0.13 exposed dom_click for LuckPT.  Its reward handler always opens a
     # confirmation dialog, so migrate saved rules to the complete action.
     if host == "pt.luckpt.de" and rule.get("submit_method") == "dom_click":
@@ -221,8 +223,9 @@ def resolve_rule(site: Mapping[str, Any], custom_rules: Mapping[str, Mapping[str
 def apply_site_options(site: Mapping[str, Any], rule: Mapping[str, Any], options: Mapping[str, Any]) -> Dict[str, Any]:
     result = dict(rule)
     prefix = "site_%s_" % site.get("id")
-    mode = ("farm" if normalize_host(str(site.get("url") or "")) in {"0ff.cc", "pt.0ff.cc"}
-            else str(options.get(prefix + "mode") or "default"))
+    host = normalize_host(str(site.get("url") or ""))
+    fixed_modes = {"0ff.cc": "farm", "pt.0ff.cc": "farm", "yemapt.org": "altcha"}
+    mode = fixed_modes.get(host) or str(options.get(prefix + "mode") or "default")
     if mode != "default" and mode != result["mode"]:
         result["mode"] = mode
         # A handler from another mode (e.g. Altcha's click) cannot be reused.
@@ -312,7 +315,7 @@ def cookie_objects(cookie_header: str, target_url: str) -> List[Dict[str, Any]]:
     return cookies
 
 
-def bql_endpoint(address: str, token: str, *, profile: str = "") -> str:
+def bql_endpoint(address: str, token: str) -> str:
     address = address.strip()
     token = token.strip()
     if not address or not token:
@@ -325,8 +328,6 @@ def bql_endpoint(address: str, token: str, *, profile: str = "") -> str:
         path = (path + "/bql") if path.endswith("/stealth") else (path + "/stealth/bql")
     query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
     query["token"] = token
-    if profile:
-        query["profile"] = profile
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, "", urllib.parse.urlencode(query), ""))
 
 
@@ -533,18 +534,72 @@ def classify_ajax_response(value: Any, rule: Mapping[str, Any]) -> Optional[Sign
     return classify(text, rule)
 
 
-YEMA_PROFILE_PATH = "/api/consumer/fetchSelfDetail"
-YEMA_SESSION_COOKIES = ("auth", "b_auth")
-YEMA_PROFILE_RELOGIN = "YemaPT 的 Browserless Profile 登录态已失效，请在 Browserless 中重新登录并保存 Profile"
+YEMA_ORIGIN = "https://www.yemapt.org"
+YEMA_LOGIN_URL = YEMA_ORIGIN + "/#/user/login"
+YEMA_LOGIN_REQUIRED = "请填写 YemaPT 站点账号和密码"
+YEMA_LOGIN_UNVERIFIED = "YemaPT 未确认账号登录，请检查账号密码及登录验证要求"
+
+
+def _yema_login_script(username: str, password: str) -> str:
+    return """(async () => {
+      const origin = "https://www.yemapt.org";
+      const loginPage = () => location.origin === origin && location.hash.split("?")[0] === "#/user/login";
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const findUser = () => document.querySelector('form input[autocomplete~="username"]');
+      const findPassword = () => document.querySelector('form input[autocomplete="current-password"]');
+      const deadline = Date.now() + 9000;
+      while (Date.now() < deadline && (!loginPage() || !findUser() || !findPassword())) await delay(200);
+      if (!loginPage()) return "unexpected-page";
+      const user = findUser(), secret = findPassword(), form = secret?.form;
+      if (!user || user.form !== form || !form) return "missing-form";
+      const needsVerification = () => Boolean(form.querySelector(
+        'input[autocomplete="one-time-code"]:required, input[autocomplete="one-time-code"][aria-required="true"], altcha-widget, .cf-turnstile'
+      ));
+      if (needsVerification()) return "verification-required";
+      if (new URL(form.getAttribute("action") || location.href, location.href).origin !== origin)
+        return "unexpected-page";
+      if (!form.hasAttribute("method")) form.method = "post";
+      if (form.method.toLowerCase() !== "post") return "unexpected-page";
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      for (const [input, value] of [[user, %s], [secret, %s]]) {
+        setValue.call(input, value);
+        input.dispatchEvent(new Event("input", {bubbles: true}));
+        input.dispatchEvent(new Event("change", {bubbles: true}));
+      }
+      const submit = form.querySelector('button[type="submit"], input[type="submit"]');
+      const ready = Date.now() + 3000;
+      while (submit?.disabled && Date.now() < ready) await delay(100);
+      if (needsVerification()) return "verification-required";
+      if (!loginPage() || !form.checkValidity() || !submit || submit.disabled) return "blocked-form";
+      form.requestSubmit(submit);
+      const submitted = Date.now() + 9000;
+      while (loginPage() && !needsVerification() && Date.now() < submitted) await delay(200);
+      return loginPage() && needsVerification() ? "verification-required" : "submitted";
+    })()""" % (json.dumps(username), json.dumps(password))
+
+
+def _yema_session_script() -> str:
+    return """(async () => {
+      if (location.origin !== "https://www.yemapt.org") return false;
+      try {
+        const response = await fetch("/api/consumer/fetchSelfDetail", {
+          credentials:"same-origin", redirect:"error", headers:{Accept:"application/json"},
+          signal:AbortSignal.timeout(7000)
+        });
+        return response.ok && (await response.json()).success === true;
+      } catch { return false; }
+    })()"""
+
+
+class _NoBrowserlessRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class BrowserlessSigner:
     def __init__(self, address: str, token: str, timeout: int = 100, *,
-                 diagnostic_log: Optional[Callable[[str], None]] = None, profile: str = ""):
-        self.profile = profile.strip()
-        if len(self.profile) > 255 or any(ord(character) < 32 for character in self.profile):
-            raise ValueError("Browserless Profile 名称无效")
-        self.endpoint = bql_endpoint(address, token, profile=self.profile)
+                 diagnostic_log: Optional[Callable[[str], None]] = None):
+        self.endpoint = bql_endpoint(address, token)
         self.timeout = max(15, min(int(timeout), 300))
         self.diagnostic_log = diagnostic_log
 
@@ -552,37 +607,37 @@ class BrowserlessSigner:
         if rule["mode"] in {"farm", "local_browser"}:
             return SignResult("failed", "此站点使用直连或本地浏览器，不调用 Browserless")
         base_url = str(site.get("url") or "").rstrip("/")
-        cookie = str(site.get("cookie") or "").strip()
-        if not base_url or (not self.profile and not cookie):
-            return SignResult("failed", "站点地址或 Cookie 为空")
-        target = target_url(base_url, str(rule["path"]), rule.get("route_fragment"))
-        if self.profile and (normalize_host(target) != "yemapt.org"
-                             or urllib.parse.urlparse(target).scheme != "https"
-                             or rule["mode"] != "altcha"):
-            return SignResult("failed", "YemaPT Profile 需要使用 HTTPS 站点地址及 Altcha 验证模式")
-        session_variables: Dict[str, Any] = {}
-        if not self.profile:
+        yema = normalize_host(base_url) == "yemapt.org"
+        target = target_url(YEMA_ORIGIN if yema else base_url, str(rule["path"]), rule.get("route_fragment"))
+        user_agent = str(site.get("ua") or "").strip()
+        session_variables: Dict[str, Any] = {"userAgent": user_agent} if user_agent else {}
+        endpoint = None
+        if yema:
+            try:
+                same_origin_url(YEMA_ORIGIN, target)
+                if urllib.parse.urlparse(target).netloc != urllib.parse.urlparse(YEMA_ORIGIN).netloc:
+                    raise ValueError()
+            except ValueError:
+                return SignResult("failed", "YemaPT 签到地址必须使用 https://www.yemapt.org/")
+            preflight = self._login_yema(site, target, reconnect=True)
+            if not isinstance(preflight, SignResult):
+                endpoint = self._reconnect_endpoint((preflight.get("reconnect") or {}).get("browserQLEndpoint"))
+        else:
+            cookie = str(site.get("cookie") or "").strip()
+            if not base_url or not cookie:
+                return SignResult("failed", "站点地址或 Cookie 为空")
             cookies = cookie_objects(cookie, target)
             if not cookies:
                 return SignResult("failed", "站点 Cookie 格式无效")
             session_variables["cookies"] = cookies
-        user_agent = str(site.get("ua") or "").strip()
-        if user_agent:
-            session_variables["userAgent"] = user_agent
-        page_diagnostics = bool(self.profile or self.diagnostic_log) and normalize_host(target) == "yemapt.org"
-        # Always inspect the page before interacting.  A site may remove its
-        # action button after either a successful sign-in or an already-signed
-        # state; both must be terminal results, regardless of sign-in mode.
-        preflight_target = (
-            target_url(base_url, str(rule["preflight_path"])) if rule.get("preflight_path") else target
-        )
-        preflight_variables = {**session_variables, "url": preflight_target}
-        preflight_wait = max(1000, min(int(rule.get("preflight_wait") or 2000), 15000))
-        preflight = self._request(
-            preflight_variables, "CheckInPreflight",
-            build_preflight_query(user_agent, preflight_wait, page_diagnostics=page_diagnostics,
-                                  inject_cookies=not self.profile),
-        )
+            preflight_target = (
+                target_url(base_url, str(rule["preflight_path"])) if rule.get("preflight_path") else target
+            )
+            preflight_wait = max(1000, min(int(rule.get("preflight_wait") or 2000), 15000))
+            preflight = self._request(
+                {**session_variables, "url": preflight_target}, "CheckInPreflight",
+                build_preflight_query(user_agent, preflight_wait),
+            )
         if isinstance(preflight, SignResult):
             return preflight
         preflight_html = str((preflight.get("before") or {}).get("html") or "")
@@ -590,15 +645,11 @@ class BrowserlessSigner:
         status = preflight.get("goto", {}).get("status")
         if status not in range(200, 400) and not (status in {403, 429, 503} and challenge):
             return SignResult("failed", "打开签到页失败")
-        if page_diagnostics:
-            evaluation = preflight.get("finalState") or {}
-            state = self._evaluation_object(evaluation)
-            if state.get("route") == "/#/user/login" and state.get("loginForm") is True:
-                return SignResult("failed", YEMA_PROFILE_RELOGIN if self.profile
-                                  else "Browserless 被 YemaPT 跳转到登录页，网页会话未生效")
         initial = classify(preflight_html, rule)
         if initial.status in {"already", "success"}:
             return initial
+        if yema and not endpoint:
+            return SignResult("failed", "Browserless 未返回同源的 YemaPT 会话续接地址")
         submit_method = str(rule.get("submit_method") or "click")
         variables = {**session_variables, "url": target, "beforeWait": 2000, "wait": int(rule.get("wait") or 3500)}
         if submit_method == "click":
@@ -618,16 +669,15 @@ class BrowserlessSigner:
             variables.update({"captchaSelector": rule["captcha_selector"], "captchaInputSelector": rule["captcha_input_selector"]})
         if rule.get("verify_success_path"):
             variables["verifyUrl"] = target_url(base_url, str(rule["verify_success_path"]))
-        data = self._request(
-            variables, "CheckIn",
-            build_query(rule, user_agent, page_diagnostics=page_diagnostics, inject_cookies=not self.profile),
-        )
+        query = build_query(rule, user_agent, page_diagnostics=yema, inject_cookies=not yema)
+        data = (self._request(variables, "CheckIn", query, endpoint=endpoint)
+                if endpoint else self._request(variables, "CheckIn", query))
         if isinstance(data, SignResult):
             return data
-        if self.profile:
+        if yema:
             state = self._evaluation_object(data.get("finalState") or {})
             if state.get("route") == "/#/user/login" and state.get("loginForm") is True:
-                return SignResult("failed", YEMA_PROFILE_RELOGIN)
+                return SignResult("failed", "YemaPT 签到前网页会话失效，需要重新登录")
         ajax_result = classify_ajax_response((data.get("response") or {}).get("value"), rule)
         if rule.get("verify_success_path"):
             if (data.get("verify") or {}).get("status") not in range(200, 400):
@@ -671,83 +721,80 @@ class BrowserlessSigner:
             return {}
         return data if isinstance(data, Mapping) else {}
 
-    def probe_yema_session(self, site: Mapping[str, Any]) -> str:
-        base = str(site.get("url") or "")
-        if normalize_host(base) != "yemapt.org" or urllib.parse.urlparse(base).scheme != "https":
-            return "站点地址须为 YemaPT 的 HTTPS 地址"
-        rule = DEFAULT_RULES["yemapt.org"]
-        target = target_url(base, rule["path"], rule["route_fragment"])
-        variables: Dict[str, Any] = {"url": target}
-        cookie_argument = cookie_mutation = ""
-        supplied = set()
-        if not self.profile:
-            cookies = cookie_objects(str(site.get("cookie") or ""), target)
-            if not cookies:
-                return "没有可注入的站点 Cookie"
-            supplied = {cookie["name"] for cookie in cookies if cookie["value"]}
-            variables["cookies"] = cookies
-            cookie_argument = "$cookies:[CookieInput!]! "
-            cookie_mutation = "setCookies:cookies(cookies:$cookies){cookies{name}}"
+    def _reconnect_endpoint(self, returned_url: Any) -> Optional[str]:
+        if not isinstance(returned_url, str):
+            return None
+        original = urllib.parse.urlsplit(self.endpoint)
+        try:
+            resumed = urllib.parse.urlsplit(same_origin_url(self.endpoint, returned_url))
+        except ValueError:
+            return None
+        if not resumed.path.startswith(original.path.rstrip("/") + "/"):
+            return None
+        token = dict(urllib.parse.parse_qsl(original.query)).get("token", "")
+        query = urllib.parse.urlencode({"token": token, "record": "false", "replay": "false"})
+        return urllib.parse.urlunsplit(resumed._replace(query=query, fragment=""))
+
+    def _login_yema(self, site: Mapping[str, Any], target: str, *,
+                    reconnect: bool) -> Any:
+        username = str(site.get("yema_username") or "").strip()
+        password = str(site.get("yema_password") or "")
+        if not username or not password:
+            return SignResult("failed", YEMA_LOGIN_REQUIRED)
+        parsed = urllib.parse.urlsplit(self.endpoint)
+        if parsed.scheme != "https":
+            return SignResult("failed", "YemaPT 账号登录需要 HTTPS Browserless 地址")
+        parameters = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+        parameters.pop("profile", None)
+        parameters.update(record="false", replay="false")
+        endpoint = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(parameters)))
         user_agent = str(site.get("ua") or "").strip()
+        variables = {"url": target, "loginUrl": YEMA_LOGIN_URL, "login": _yema_login_script(username, password)}
         if user_agent:
             variables["userAgent"] = user_agent
         agent_arg = " $userAgent:String!" if user_agent else ""
         agent_mutation = "userAgent(userAgent:$userAgent){time}" if user_agent else ""
-        profile_script = """(async () => {
-          if (location.hostname !== 'www.yemapt.org' && location.hostname !== 'yemapt.org') return null;
-          try {
-            const response = await fetch(%s, {credentials:'same-origin', redirect:'error',
-              headers:{Accept:'application/json'}, signal:AbortSignal.timeout(10000)});
-            const body = await response.json().catch(() => null);
-            return JSON.stringify({status:response.status, success:body?.success ?? null});
-          } catch { return null; }
-        })()""" % json.dumps(YEMA_PROFILE_PATH)
-        query = f"""mutation YemaSession({cookie_argument}$url:String!{agent_arg}) {{
+        after_login = 'reconnect(timeout:30000){browserQLEndpoint}' if reconnect else ""
+        snapshot = "before:html{html}" if reconnect else ""
+        query = f"""mutation YemaLogin($url:String! $loginUrl:String! $login:String!{agent_arg}) {{
           {agent_mutation}
-          {cookie_mutation}
+          loginPage:goto(url:$loginUrl,waitUntil:domContentLoaded){{status}}
+          login:evaluate(content:$login){{value}}
           goto(url:$url,waitUntil:domContentLoaded){{status}}
-          waitForTimeout(time:8000){{time}}
-          received:cookies{{cookies{{name}}}}
+          waitForTimeout(time:5000){{time}}
+          verified:evaluate(content:{json.dumps(_yema_session_script())}){{value}}
           {_browserless_page_state("finalState")}
-          profile:evaluate(content:{json.dumps(profile_script)}){{value}}
+          {snapshot}
+          {after_login}
         }}"""
-        data = self._request(variables, "YemaSession", query)
-        expected = set(YEMA_SESSION_COOKIES)
-
-        def present(names: set) -> str:
-            return "、".join(name for name in YEMA_SESSION_COOKIES if name in names) or "无"
-
+        data = self._request(variables, "YemaLogin", query, endpoint=endpoint)
         if isinstance(data, SignResult):
-            if self.profile:
-                return data.message
-            return f"配置会话字段 {present(supplied)}｜Browserless 探测失败"
+            return data
+        login_state = (data.get("login") or {}).get("value")
+        if login_state in {"verification-required", '"verification-required"'}:
+            return SignResult("failed", "YemaPT 登录需要额外验证码，请在站点确认登录验证要求")
+        if login_state in {"missing-form", "unexpected-page", '"missing-form"', '"unexpected-page"'}:
+            return SignResult("failed", "Browserless 未打开 YemaPT 的账号密码登录表单")
+        verified = (data.get("verified") or {}).get("value")
+        state = self._evaluation_object(data.get("finalState") or {})
+        if (verified is not True and verified != "true") or not state.get("route") or state.get("loginForm") is not False:
+            return SignResult("failed", YEMA_LOGIN_UNVERIFIED)
+        if self.diagnostic_log is not None:
+            self.diagnostic_log("YemaPT Browserless 账号登录成功，网页会话已验证")
+        return data
 
-        def reported(field: str) -> str:
-            cookie_state = data.get(field)
-            if not isinstance(cookie_state, Mapping) or not isinstance(cookie_state.get("cookies"), list):
-                return "未知"
-            return present({cookie["name"] for cookie in cookie_state["cookies"]
-                            if isinstance(cookie, Mapping) and cookie.get("name") in expected})
-
-        profile = self._evaluation_object(data.get("profile") or {})
-        status = profile.get("status")
-        status = status if type(status) is int and 100 <= status <= 599 else "未知"
-        success = profile.get("success")
-        verdict = "通过" if success is True else "拒绝" if success is False or status == 401 else "未知"
-        result = f"导航后 Cookie {reported('received')}｜网页 API HTTP {status}，会话{verdict}"
-        if self.profile:
-            state = self._evaluation_object(data.get("finalState") or {})
-            if state.get("route") == "/#/user/login" and state.get("loginForm") is True:
-                return f"Browserless Profile｜{result}｜{YEMA_PROFILE_RELOGIN}"
-            return f"Browserless Profile｜{result}"
-        return f"配置会话字段 {present(supplied)}｜Browserless 注入 {reported('setCookies')}｜{result}"
+    def probe_yema_session(self, site: Mapping[str, Any]) -> str:
+        rule = DEFAULT_RULES["yemapt.org"]
+        target = target_url(YEMA_ORIGIN, rule["path"], rule["route_fragment"])
+        result = self._login_yema(site, target, reconnect=False)
+        return result.message if isinstance(result, SignResult) else "账号登录成功，网页会话已验证"
 
     def _log_page_states(self, variables: Mapping[str, Any], operation: str, data: Mapping[str, Any]) -> None:
         log = self.diagnostic_log
         if log is None or normalize_host(str(variables.get("url") or "")) != "yemapt.org":
             return
-        if operation in {"CheckInPreflight", "YemaSession"}:
-            phases = [("finalState", "预检" if operation == "CheckInPreflight" else "只读探测")]
+        if operation in {"CheckInPreflight", "YemaLogin"}:
+            phases = [("finalState", "账号登录" if operation == "YemaLogin" else "预检")]
         else:
             phases = [("beforeState", "提交前"), ("finalState", "最终")]
         for field, phase in phases:
@@ -765,16 +812,18 @@ class BrowserlessSigner:
             login_form = {True: "有", False: "无"}[has_form] if isinstance(has_form, bool) else "未知"
             log(f"YemaPT Browserless 诊断｜{phase}｜路由 {route}｜登录表单 {login_form}")
 
-    def _request(self, variables: Mapping[str, Any], operation: str, query: str) -> Any:
+    def _request(self, variables: Mapping[str, Any], operation: str, query: str, *,
+                 endpoint: Optional[str] = None) -> Any:
         payload = json.dumps({"query": query, "operationName": operation, "variables": variables}).encode()
-        request = urllib.request.Request(self.endpoint, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        request = urllib.request.Request(endpoint or self.endpoint, data=payload,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+        open_url = (urllib.request.build_opener(_NoBrowserlessRedirect()).open if operation == "YemaLogin"
+                    else urllib.request.urlopen)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with open_url(request, timeout=self.timeout) as response:
                 value = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             self._log_page_states(variables, operation, {})
-            if self.profile and exc.code in {400, 404}:
-                return SignResult("failed", f"Browserless HTTP {exc.code}，请确认 Profile 已保存且属于该站点所选 Token")
             return SignResult("failed", "Browserless HTTP %s" % exc.code)
         except (urllib.error.URLError, TimeoutError, ValueError):
             self._log_page_states(variables, operation, {})
@@ -783,6 +832,10 @@ class BrowserlessSigner:
         self._log_page_states(variables, operation, data)
         errors = value.get("errors") or []
         if errors:
+            if operation == "YemaLogin":
+                if data.get("login") and data.get("verified"):
+                    return data
+                return SignResult("failed", "Browserless 执行 YemaPT 登录失败，未取得网页会话诊断")
             message = str(errors[0].get("message") or "未知错误")
             if "waiting for page navigation" in message.lower():
                 return SignResult("failed", "Browserless 页面导航超时；请检查该站是否可由当前 Browserless 节点访问")
@@ -868,31 +921,6 @@ class HttpSigner:
             response.raise_for_status()
             return response
         raise ValueError("站点重定向次数过多")
-
-    def probe_yema_session(self, site: Mapping[str, Any]) -> str:
-        import requests
-
-        base = str(site.get("url") or "")
-        cookie = str(site.get("cookie") or "").strip()
-        if normalize_host(base) != "yemapt.org" or urllib.parse.urlparse(base).scheme != "https" or not cookie:
-            return "缺少 YemaPT HTTPS 地址或 Cookie"
-        headers = {"Cookie": cookie, "Accept": "application/json", "Referer": base}
-        if site.get("ua"):
-            headers["User-Agent"] = str(site["ua"])
-        try:
-            with requests.get(same_origin_url(base, YEMA_PROFILE_PATH), headers=headers,
-                              proxies=self.proxies if site.get("proxy") else None,
-                              timeout=min(self.timeout, 15), allow_redirects=False) as response:
-                status = response.status_code
-                try:
-                    payload = response.json()
-                except ValueError:
-                    payload = {}
-                success = payload.get("success") if isinstance(payload, Mapping) else None
-        except requests.RequestException:
-            return "Cookie 专用接口请求失败"
-        verdict = "通过" if success is True else "拒绝" if success is False or status == 401 else "未知"
-        return f"网页 API HTTP {status}，会话{verdict}"
 
     def sign(self, site: Mapping[str, Any], rule: Mapping[str, Any]) -> SignResult:
         import requests
@@ -1077,16 +1105,21 @@ class HybridSigner:
         if rule.get("mode") == "local_browser":
             local = self.local or LocalBrowserSigner()
             return local.sign(site, rule)
-        first = self.direct.sign(site, rule)
-        if rule.get("mode") == "farm" or first.status in {"success", "already"}:
+        yema = normalize_host(str(site.get("url") or "")) == "yemapt.org"
+        first = None if yema else self.direct.sign(site, rule)
+        if first and (rule.get("mode") == "farm" or first.status in {"success", "already"}):
             return first
+        prefix = first.message + "；" if first else ""
         try:
             browserless = self.browserless_factory()
         except ValueError:
-            return SignResult("failed", first.message + "；Browserless 地址配置无效")
+            return SignResult("failed", prefix + "Browserless 地址配置无效")
         if browserless is None:
-            return SignResult("failed", first.message + "；未配置 Browserless Token，无法兜底")
+            message = "未配置 Browserless Token，无法兜底" if first else "未配置 YemaPT 的 Browserless Token"
+            return SignResult("failed", prefix + message)
         result = browserless.sign(site, rule)
+        if first is None:
+            return result
         if result.status in {"success", "already"}:
             return SignResult(result.status, "Browserless 兜底：" + result.message)
         return SignResult("failed", first.message + "；Browserless 兜底：" + result.message)
