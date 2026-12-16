@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.11"
+    plugin_version = "3.0.12"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -103,7 +103,11 @@ class CaptchaSignIn(_PluginBase):
         self._browserless_url = str(config.get("browserless_url") or DEFAULT_BROWSERLESS_URL).strip()
         self._site_rules = str(config.get("site_rules") or "")
         self._run_once = bool(config.get("run_once", False))
-        if self._run_once:
+        if config.get("probe_yema_once"):
+            self._run_once = False
+            self.update_config(self._config())
+            self._probe_yema_session()
+        elif self._run_once:
             self._run_once = False
             self.update_config(self._config())
             self.run_sign_in()
@@ -118,7 +122,8 @@ class CaptchaSignIn(_PluginBase):
                 "site_ids": self._site_ids, "concurrency": self._concurrency,
                 "retry_delay_minutes": self._retry_delay_minutes, "retry_count": self._retry_count,
                 "browserless_url": self._browserless_url, "browserless_tokens": self._browserless_tokens,
-                "site_rules": self._site_rules, "run_once": self._run_once, **self._site_options}
+                "site_rules": self._site_rules, "run_once": self._run_once, "probe_yema_once": False,
+                **self._site_options}
 
     @classmethod
     def _load_token_groups(cls, config: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -188,6 +193,7 @@ class CaptchaSignIn(_PluginBase):
                 field("VSwitch", "run_once", "保存后立即执行一次")),
             row(field("VCronField", "cron", "执行周期", placeholder="15 8 * * *"),
                 field("VTextField", "concurrency", "并发数", type="number", min=1, max=5)),
+            row(field("VSwitch", "probe_yema_once", "保存后只诊断一次 YemaPT 网页会话")),
             row(field("VTextField", "retry_delay_minutes", "失败后等待分钟数", type="number", min=1, max=1440),
                 field("VTextField", "retry_count", "失败后重试次数", type="number", min=0, max=5,
                       hint="额外执行次数；0 为关闭", **{"persistent-hint": True})),
@@ -451,6 +457,28 @@ class CaptchaSignIn(_PluginBase):
                   and str(item.get("site_id")) in selected
                   and str(item.get("site_id")) != result.get("site_id")]
         self._save_results(latest + [result])
+
+    def _probe_yema_session(self) -> None:
+        from app.core.config import settings
+
+        if self._unlock_key is None:
+            logger.info("YemaPT 会话诊断：请先解锁插件")
+            return
+        site = next((entry for entry in SiteOper().list_order_by_pri()
+                     if entry.id in self._site_tokens and normalize_host(str(entry.url or "")) == "yemapt.org"), None)
+        if site is None or not self._site_tokens[site.id]:
+            logger.info("YemaPT 会话诊断：需选择 YemaPT 并配置 Browserless Token")
+            return
+        data = self._site_dict(site)
+        http = HttpSigner(None, proxies=getattr(settings, "PROXY", None))
+        logger.info("YemaPT 会话诊断｜MoviePilot 直连｜%s", http.probe_yema_session(data))
+        try:
+            browser = BrowserlessSigner(self._browserless_url, self._site_tokens[site.id],
+                                        timeout=60, diagnostic_log=logger.info)
+        except ValueError:
+            logger.info("YemaPT 会话诊断：Browserless 地址配置无效")
+            return
+        logger.info("YemaPT 会话诊断｜Browserless｜%s", browser.probe_yema_session(data))
 
     def _make_signer(self, token: str) -> HybridSigner:
         from app.core.config import settings
