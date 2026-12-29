@@ -28,6 +28,8 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 DEFAULT_RULES: Dict[str, Dict[str, Any]] = {
     "ptchdbits.co": {"mode": "chd", "path": "/bakatest.php", "submit_text": "不会",
                       "already_keywords": ["今天已经签过到了"], "strict_status_keywords": True},
+    "cangbao.ge": {"mode": "open_page", "path": "/attendance.php", "http_handler": "cangbao",
+                   "already_keywords": ["今天已经签到过了"]},
     "0ff.cc": {"mode": "farm", "path": "/attendance.php"},
     "pt.0ff.cc": {"mode": "farm", "path": "/attendance.php"},
     "open.cd": {
@@ -195,7 +197,7 @@ def resolve_rule(site: Mapping[str, Any], custom_rules: Mapping[str, Mapping[str
     rule = dict(preset or {})
     # CHDBits must always use its bank and native skip action. Generic overrides
     # must never turn this into a normal submit or a Browserless request.
-    if host == "ptchdbits.co":
+    if host in {"ptchdbits.co", "cangbao.ge"}:
         return validate_rule(rule)
     rule.update(custom)
     if host == "yemapt.org":
@@ -1076,7 +1078,8 @@ class HttpSigner:
         import requests
 
         sky = rule.get("http_handler") == "hdsky" and rule["mode"] in {"image", "trigger_image"}
-        if rule["mode"] not in {"image", "farm"} and not sky:
+        cangbao = rule.get("http_handler") == "cangbao"
+        if rule["mode"] not in {"image", "farm"} and not sky and not cangbao:
             return SignResult("failed", "此签到流程需要浏览器")
         base = str(site.get("url") or "")
         cookie = str(site.get("cookie") or "")
@@ -1092,6 +1095,14 @@ class HttpSigner:
                 if site.get("proxy") and self.proxies:
                     session.proxies.update(self.proxies)
                 target = target_url(base, str(rule["path"]))
+                if cangbao:
+                    for attempt in range(2):
+                        response = self._request(session, "GET", "https://cangbao.ge/attendance.php")
+                        if "今天已经签到过了" in response.text:
+                            if attempt:
+                                return SignResult("success", "再次访问已确认签到成功")
+                            return SignResult("already", "今天已经签到过了")
+                    return SignResult("failed", "未确认藏宝阁签到结果，请检查 Cookie 或签到页面")
                 if rule.get("preflight_path"):
                     initial = self._request(session, "GET", target_url(base, str(rule["preflight_path"])))
                     state = classify(initial.text, rule)
@@ -1257,7 +1268,7 @@ class HybridSigner:
             return local.sign(site, rule)
         yema = normalize_host(str(site.get("url") or "")) == "yemapt.org"
         first = None if yema else self.direct.sign(site, rule)
-        if first and (rule.get("mode") == "farm" or first.status in {"success", "already"}):
+        if first and (rule.get("http_handler") == "cangbao" or rule.get("mode") == "farm" or first.status in {"success", "already"}):
             return first
         prefix = first.message + "；" if first else ""
         try:

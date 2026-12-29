@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.19"
+    plugin_version = "3.0.20"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -238,7 +238,8 @@ class CaptchaSignIn(_PluginBase):
                 rule = {"mode": "open_page"}
             farm = rule["mode"] == "farm"
             chd = rule["mode"] == "chd"
-            fixed = farm or chd
+            cangbao = rule.get("http_handler") == "cangbao"
+            fixed = farm or chd or cangbao
             host = normalize_host(str(site.url or ""))
             piggo = host == "piggo.me"
             yema = host == "yemapt.org"
@@ -250,7 +251,7 @@ class CaptchaSignIn(_PluginBase):
                 defaults[prefix + "token"] = 0
             if yema:
                 defaults[prefix + "mode"] = "altcha"
-            if chd:
+            if chd or cangbao:
                 defaults[prefix + "button_source"] = "default"
                 defaults[prefix + "success_source"] = "default"
             compact = {"density": "compact", "variant": "outlined", "hide-details": True}
@@ -258,14 +259,14 @@ class CaptchaSignIn(_PluginBase):
                 {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [
                     {"component": "div", "props": {"class": "text-body-2 font-weight-medium text-truncate", "title": str(site.name)}, "text": str(site.name)}]},
                 {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
-                    field("VSelect", prefix + "mode", "模式", items=mode_items, disabled=fixed or piggo or yema, **compact)]},
+                    field("VSelect", prefix + "mode", "模式", items=[{"title": "新版签到直连", "value": "open_page"}] if cangbao else mode_items, disabled=fixed or piggo or yema, **compact)]},
                 {"component": "VCol", "props": {"cols": 6, "md": 2}, "content": [
                     field("VSelect", prefix + "token", "Token", items=token_items,
-                          disabled="{{ ['farm', 'local_browser', 'chd'].includes(%smode) }}" % prefix, **compact)]},
+                          disabled=cangbao or "{{ ['farm', 'local_browser', 'chd'].includes(%smode) }}" % prefix, **compact)]},
                 {"component": "VCol", "props": {"cols": 6, "md": 2}, "content": [
                     field("VSelect", prefix + "button_source", "按钮文字", items=[{"title": "不会", "value": "default"}] if chd else choice_items, disabled=fixed, **compact)]},
                 {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
-                    field("VSelect", prefix + "success_source", "成功文字确认", items=[{"title": "今天已经签过到了", "value": "default"}] if chd else choice_items, disabled=chd, **compact)]},
+                    field("VSelect", prefix + "success_source", "成功文字确认", items=[{"title": "今天已经签过到了", "value": "default"}] if chd else choice_items, disabled=chd or cangbao, **compact)]},
             ]}
             details = []
             if yema:
