@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.21"
+    plugin_version = "3.0.22"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -169,7 +169,7 @@ class CaptchaSignIn(_PluginBase):
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         sites = [site for site in SiteOper().list_order_by_pri()
-                 if getattr(site, "cookie", None) or normalize_host(str(site.url or "")) in {"piggo.me", "yemapt.org"}]
+                 if getattr(site, "cookie", None) or normalize_host(str(site.url or "")) in {"piggo.me", "yemapt.org", "cangbao.ge"}]
         options = [{"title": site.name, "value": site.id} for site in sites]
         defaults = self._config()
         try:
@@ -538,7 +538,25 @@ class CaptchaSignIn(_PluginBase):
 
     @staticmethod
     def _site_dict(site: Any) -> Dict[str, Any]:
-        return {key: getattr(site, key, None) for key in ("id", "name", "url", "cookie", "ua", "proxy")}
+        info = {key: getattr(site, key, None) for key in ("id", "name", "url", "cookie", "ua", "proxy")}
+        if normalize_host(str(info["url"] or "")) == "cangbao.ge":
+            info.update(url="https://cangbao.ge", cookie="")
+        return info
+
+    @staticmethod
+    def _cangbao_cookie() -> str:
+        try:
+            try:
+                from app.sdk._legacy.cookiecloud import CookieCloudHelper
+            except ImportError:
+                from app.helper.cookiecloud import CookieCloudHelper
+            cookies, _ = CookieCloudHelper().download()
+            cookie = (cookies or {}).get("cangbao.ge") or (cookies or {}).get(".cangbao.ge")
+        except Exception:
+            raise ValueError("藏宝阁 CookieCloud 读取失败，请检查 MoviePilot 同步配置") from None
+        if not isinstance(cookie, str) or not cookie.strip():
+            raise ValueError("CookieCloud 缺少 cangbao.ge 的 Cookie，请登录主站并同步")
+        return cookie.strip()
 
     def _sign_one(self, site: Any, rules: Dict[str, Dict[str, Any]], signer: HybridSigner) -> Dict[str, str]:
         info = self._site_dict(site)
@@ -548,6 +566,8 @@ class CaptchaSignIn(_PluginBase):
         try:
             rule = resolve_rule(info, rules, self._site_options)
             sign_url = target_url(sign_url, str(rule["path"]), rule.get("route_fragment"))
+            if rule.get("http_handler") == "cangbao":
+                info["cookie"] = self._cangbao_cookie()
             if rule["mode"] == "local_browser" and normalize_host(str(info.get("url") or "")) == "piggo.me":
                 prefix = f"site_{info['id']}_"
                 for key in ("piggo_username", "piggo_password"):
