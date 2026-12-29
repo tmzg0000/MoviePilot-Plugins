@@ -166,7 +166,8 @@ DEFAULT_BROWSERLESS_URL = "https://production-sfo.browserless.io"
 
 
 def normalize_host(url: str) -> str:
-    return (urllib.parse.urlparse(url).hostname or "").lower().removeprefix("www.").rstrip(".")
+    host = (urllib.parse.urlparse(url).hostname or "").lower().removeprefix("www.").rstrip(".")
+    return "cangbao.ge" if host == "api.cangbao.ge" else host
 
 
 def parse_rules(raw: Any) -> Dict[str, Dict[str, Any]]:
@@ -1082,6 +1083,8 @@ class HttpSigner:
         if rule["mode"] not in {"image", "farm"} and not sky and not cangbao:
             return SignResult("failed", "此签到流程需要浏览器")
         base = str(site.get("url") or "")
+        if cangbao:
+            base = "https://cangbao.ge"
         cookie = str(site.get("cookie") or "")
         if not base or not cookie:
             return SignResult("failed", "站点地址或 Cookie 为空")
@@ -1097,7 +1100,7 @@ class HttpSigner:
                 target = target_url(base, str(rule["path"]))
                 if cangbao:
                     for attempt in range(2):
-                        response = self._request(session, "GET", "https://cangbao.ge/attendance.php")
+                        response = self._request(session, "GET", target)
                         if "今天已经签到过了" in response.text:
                             if attempt:
                                 return SignResult("success", "再次访问已确认签到成功")
