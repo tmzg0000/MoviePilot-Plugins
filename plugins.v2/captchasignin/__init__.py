@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.26"
+    plugin_version = "3.0.27"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -335,6 +335,8 @@ class CaptchaSignIn(_PluginBase):
             site_name = str(row.get("site") or "未知站点")
             site_url = str(row.get("url") or "").strip()
             result = "签到成功" if row.get("status") in {"success", "already"} else str(row.get("message") or "-")
+            if normalize_host(site_url) == "dstudio.me" and row.get("message"):
+                result = str(row["message"])
             if row.get("status") in {"success", "already"} and "；广告" in str(row.get("message") or ""):
                 result += "；广告" + str(row["message"]).split("；广告", 1)[1]
             rows.append({"component": "tr", "content": [
@@ -426,7 +428,10 @@ class CaptchaSignIn(_PluginBase):
         for site, token in selected:
             previous = daily_state.get(site_state_key(self._site_dict(site)))
             if isinstance(previous, dict) and previous.get("status") in {"success", "already"}:
-                results.append(dict(previous, message="今日已成功签到，已跳过网络签到"))
+                if normalize_host(str(site.url or "")) == "dstudio.me":
+                    results.append(dict(previous, message="今天的奖励已到账"))
+                else:
+                    results.append(dict(previous, message="今日已成功签到，已跳过网络签到"))
             else:
                 pending.append((site, token))
         if not pending:
@@ -595,7 +600,8 @@ class CaptchaSignIn(_PluginBase):
         if notify:
             summary = "\n".join(
                 f"{item['site']}：{item['message']}"
-                if item["status"] == "success" and item.get("url") == "https://cangbao.ge/api/checkin"
+                if normalize_host(str(item.get("url") or "")) == "dstudio.me"
+                or (item["status"] == "success" and item.get("url") == "https://cangbao.ge/api/checkin")
                 else "%s：%s - %s" % (item["site"], item["status"], item["message"])
                 for item in results
             )

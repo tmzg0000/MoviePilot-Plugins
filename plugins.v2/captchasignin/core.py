@@ -432,11 +432,13 @@ WHEEL_SCRIPT = r"""(async () => {
     const onWheel = location.protocol === 'https:' &&
         ['dstudio.me', 'www.dstudio.me'].includes(location.hostname) &&
         location.pathname === '/magic-wheel.php';
-    if (!onWheel) return false;
-    let clicked = false;
-    for (let tick = 0; tick <= 48; tick++) {
-        if (document.body.innerText.includes('今天的奖励已到账')) return true;
-        if (!clicked && tick < 16) {
+    if (!onWheel) return 'redirect';
+    const marker = '今天的奖励已到账';
+    let clicked = false, ambiguous = false;
+    for (let tick = 0; tick <= 80; tick++) {
+        const text = document.body.innerText.replace(/\s+/g, '');
+        if (text.includes(marker)) return true;
+        if (!clicked && tick < 40) {
             const matches = [...document.querySelectorAll(
                 'button, input[type=button], input[type=submit], a, [role=button]'
             )].filter(el => {
@@ -445,14 +447,15 @@ WHEEL_SCRIPT = r"""(async () => {
                     el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
                     !el.closest(':disabled, [aria-disabled=true], [inert], [hidden]');
             });
+            ambiguous = matches.length > 1;
             if (matches.length === 1) {
                 clicked = true;
                 matches[0].click();
             }
         }
-        if (tick < 48) await new Promise(resolve => setTimeout(resolve, 250));
+        if (tick < 80) await new Promise(resolve => setTimeout(resolve, 250));
     }
-    return false;
+    return clicked ? 'pending' : ambiguous ? 'ambiguous' : 'missing';
 })()"""
 WHEEL_CHECK = f"wheel:evaluate(content:{json.dumps(WHEEL_SCRIPT, ensure_ascii=False)}){{value}}"
 
@@ -460,9 +463,16 @@ WHEEL_CHECK = f"wheel:evaluate(content:{json.dumps(WHEEL_SCRIPT, ensure_ascii=Fa
 def wheel_result(data: Mapping[str, Any], navigation: str, status: str) -> SignResult:
     if (data.get(navigation) or {}).get("status") not in range(200, 300):
         return SignResult("failed", "无法打开免费魔力转盘")
-    if (data.get("wheel") or {}).get("value") in (True, "true"):
-        return SignResult(status, "免费魔力转盘：今天的奖励已到账")
-    return SignResult("failed", "免费魔力转盘未显示“今天的奖励已到账”，签到未完成")
+    value = str((data.get("wheel") or {}).get("value") or "")
+    if value in {"True", "true"}:
+        return SignResult(status, "今天的奖励已到账")
+    reason = {
+        "redirect": "未进入转盘页，请检查登录状态",
+        "missing": "未找到可用的“免费抽一次”按钮",
+        "ambiguous": "发现多个免费抽奖按钮，已跳过点击",
+        "pending": "已点击“免费抽一次”，等待到账超时",
+    }.get(value, "未获取到转盘结果")
+    return SignResult("failed", reason + "，未确认转盘奖励到账")
 
 
 def build_query(rule: Mapping[str, Any], user_agent: Optional[str] = None, *,
@@ -1363,7 +1373,8 @@ class HybridSigner:
             local = self.local or LocalBrowserSigner()
             return local.sign(site, rule)
         yema = normalize_host(str(site.get("url") or "")) == "yemapt.org"
-        first = None if yema else self.direct.sign(site, rule)
+        wheel = rule.get("verify_success_path") == "/magic-wheel.php"
+        first = None if yema or wheel else self.direct.sign(site, rule)
         if first and (rule.get("http_handler") == "cangbao" or rule.get("mode") == "farm" or first.status in {"success", "already"}):
             return first
         prefix = first.message + "；" if first else ""
@@ -1372,6 +1383,8 @@ class HybridSigner:
         except ValueError:
             return SignResult("failed", prefix + "Browserless 地址配置无效")
         if browserless is None:
+            if wheel:
+                return SignResult("failed", "DStudio 未配置 Browserless Token")
             message = "未配置 Browserless Token，无法兜底" if first else "未配置 YemaPT 的 Browserless Token"
             return SignResult("failed", prefix + message)
         result = browserless.sign(site, rule)
