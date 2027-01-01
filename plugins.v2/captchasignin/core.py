@@ -28,8 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 DEFAULT_RULES: Dict[str, Dict[str, Any]] = {
     "ptchdbits.co": {"mode": "chd", "path": "/bakatest.php", "submit_text": "不会",
                       "already_keywords": ["今天已经签过到了"], "strict_status_keywords": True},
-    "cangbao.ge": {"mode": "open_page", "path": "/attendance.php", "http_handler": "cangbao",
-                   "already_keywords": ["今天已经签到过了"]},
+    "cangbao.ge": {"mode": "open_page", "path": "/api/checkin", "http_handler": "cangbao"},
     "0ff.cc": {"mode": "farm", "path": "/attendance.php"},
     "pt.0ff.cc": {"mode": "farm", "path": "/attendance.php"},
     "open.cd": {
@@ -123,7 +122,7 @@ DEFAULT_RULES: Dict[str, Dict[str, Any]] = {
         "already_keywords": ["今日已签到", "今天已签到", "已簽到"],
         "strict_status_keywords": True, "success_keywords": ["签到成功"],
     },
-    "dstudio.me": {"mode": "cloudflare", "path": "/attendance.php"},
+    "dstudio.me": {"mode": "cloudflare", "path": "/attendance.php", "verify_success_path": "/magic-wheel.php"},
     "tangpt.top": {
         "mode": "cloudflare",
         "path": "/attendance.php",
@@ -200,6 +199,9 @@ def resolve_rule(site: Mapping[str, Any], custom_rules: Mapping[str, Mapping[str
     # must never turn this into a normal submit or a Browserless request.
     if host in {"ptchdbits.co", "cangbao.ge"}:
         return validate_rule(rule)
+    if host == "dstudio.me":
+        # Keep button settings, but never let a saved mode or success phrase bypass the wheel.
+        custom = {key: custom[key] for key in ("submit_selector", "submit_method", "submit_text", "wait") if key in custom}
     rule.update(custom)
     if host == "yemapt.org":
         rule.update(mode="altcha", submit_method="altcha_click")
@@ -227,7 +229,7 @@ def apply_site_options(site: Mapping[str, Any], rule: Mapping[str, Any], options
     result = dict(rule)
     prefix = "site_%s_" % site.get("id")
     host = normalize_host(str(site.get("url") or ""))
-    fixed_modes = {"0ff.cc": "farm", "pt.0ff.cc": "farm", "yemapt.org": "altcha"}
+    fixed_modes = {"0ff.cc": "farm", "pt.0ff.cc": "farm", "yemapt.org": "altcha", "dstudio.me": "cloudflare"}
     mode = fixed_modes.get(host) or str(options.get(prefix + "mode") or "default")
     if mode != "default" and mode != result["mode"]:
         result["mode"] = mode
@@ -253,7 +255,7 @@ def apply_site_options(site: Mapping[str, Any], rule: Mapping[str, Any], options
         # when the user requested a text label instead of the preset selector.
         if result.get("submit_method", "click") == "click":
             result["submit_method"] = "dom_click"
-    if options.get(prefix + "success_source") == "custom":
+    if host != "dstudio.me" and options.get(prefix + "success_source") == "custom":
         words = [line.strip() for line in str(options.get(prefix + "success_text") or "").splitlines() if line.strip()]
         if not words:
             raise ValueError("自定义成功确认文字不能为空")
@@ -296,6 +298,8 @@ def site_state_key(site: Mapping[str, Any]) -> str:
     if normalize_host(str(site.get("url") or "")) == "ptchdbits.co":
         day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
         return ("id:" + site_id if site_id else "host:ptchdbits.co") + ":chd:" + day
+    if normalize_host(str(site.get("url") or "")) == "dstudio.me":
+        return ("id:" + site_id if site_id else "host:dstudio.me") + ":wheel"
     if site_id:
         return "id:" + site_id
     host = urllib.parse.urlparse(str(site.get("url") or "")).hostname
@@ -423,6 +427,17 @@ def _browserless_page_state(alias: str) -> str:
     return f"{alias}:evaluate(content:{json.dumps(script)}){{value}}"
 
 
+WHEEL_CHECK = """wheel:evaluate(content:"location.pathname === '/magic-wheel.php' && document.body.innerText.includes('今天的奖励已到账')"){value}"""
+
+
+def wheel_result(data: Mapping[str, Any], navigation: str, status: str) -> SignResult:
+    if (data.get(navigation) or {}).get("status") not in range(200, 300):
+        return SignResult("failed", "无法打开免费魔力转盘")
+    if (data.get("wheel") or {}).get("value") in (True, "true"):
+        return SignResult(status, "免费魔力转盘：今天的奖励已到账")
+    return SignResult("failed", "免费魔力转盘未显示“今天的奖励已到账”，签到未完成")
+
+
 def build_query(rule: Mapping[str, Any], user_agent: Optional[str] = None, *,
                 page_diagnostics: bool = False, inject_cookies: bool = True) -> str:
     """Build one BrowserQL operation for a site check-in.
@@ -449,8 +464,14 @@ def build_query(rule: Mapping[str, Any], user_agent: Optional[str] = None, *,
         variable_suffix += " $trigger:String! $triggerWait:Float!"
     if altcha:
         variable_suffix += " $altchaSelector:String!"
+    verification = ""
     if verifies_success:
         variable_suffix += " $verifyUrl:String!"
+        verification = "verify:goto(url:$verifyUrl,waitUntil:domContentLoaded){status}\n      "
+        if rule["verify_success_path"] == "/magic-wheel.php":
+            verification += "wheelWait:waitForTimeout(time:2000){time}\n      " + WHEEL_CHECK
+        else:
+            verification += "verifyPage:html{html}"
     if extra:
         variable_suffix += " " + extra
     variable_suffix += user_agent_variable
@@ -480,11 +501,11 @@ def build_query(rule: Mapping[str, Any], user_agent: Optional[str] = None, *,
               "altcha:click(selector:$altchaSelector){selector time}" if altcha else "",
               solve,
               "submit:click(selector:$selector){selector time}" if native_click else "submit:evaluate(content:$submit){value}",
-              "verify:goto(url:$verifyUrl,waitUntil:domContentLoaded){status}\n      verifyPage:html{html}" if verifies_success else "",
+              verification,
               _browserless_page_state("finalState") if page_diagnostics else "")
 
 
-def build_preflight_query(user_agent: Optional[str] = None, wait: int = 2000, *,
+def build_preflight_query(user_agent: Optional[str] = None, wait: int = 2000, *, wheel: bool = False,
                           page_diagnostics: bool = False, inject_cookies: bool = True) -> str:
     """Read the page before a solver can fail on an absent post-sign-in CAPTCHA."""
     set_user_agent = "userAgent(userAgent:$userAgent){time}" if user_agent else ""
@@ -496,10 +517,10 @@ def build_preflight_query(user_agent: Optional[str] = None, wait: int = 2000, *,
       %s
       goto(url:$url,waitUntil:domContentLoaded){status}
       waitForTimeout(time:%s){time}
-      before:html{html}
+      %s
       %s
     }""" % (cookie_variable, user_agent_variable, set_user_agent, cookie_mutation,
-              max(1000, min(int(wait), 15000)),
+              max(1000, min(int(wait), 15000)), WHEEL_CHECK if wheel else "before:html{html}",
               _browserless_page_state("finalState") if page_diagnostics else "")
 
 
@@ -706,7 +727,14 @@ class BrowserlessSigner:
         if status not in range(200, 400) and not (status in {403, 429, 503} and challenge):
             return SignResult("failed", "打开签到页失败")
         initial = classify(preflight_html, rule)
+        wheel = rule.get("verify_success_path") == "/magic-wheel.php"
         if initial.status in {"already", "success"}:
+            if wheel:
+                check = self._request(
+                    {**session_variables, "url": target_url(base_url, rule["verify_success_path"])},
+                    "CheckInPreflight", build_preflight_query(user_agent, wheel=True),
+                )
+                return check if isinstance(check, SignResult) else wheel_result(check, "goto", "already")
             return initial
         submit_method = str(rule.get("submit_method") or "click")
         variables = {**session_variables, "url": target, "beforeWait": 2000, "wait": int(rule.get("wait") or 3500)}
@@ -730,6 +758,8 @@ class BrowserlessSigner:
         data = self._request(variables, "CheckIn", build_query(rule, user_agent))
         if isinstance(data, SignResult):
             return data
+        if wheel:
+            return wheel_result(data, "verify", "success")
         ajax_result = classify_ajax_response((data.get("response") or {}).get("value"), rule)
         if rule.get("verify_success_path"):
             if (data.get("verify") or {}).get("status") not in range(200, 400):
@@ -1075,16 +1105,54 @@ class HttpSigner:
             return response
         raise ValueError("站点重定向次数过多")
 
+    def _sign_cangbao(self, site: Mapping[str, Any]) -> SignResult:
+        import requests
+
+        token = str(site.get("apikey") or "").strip()
+        if not token:
+            return SignResult("failed", "请在 MoviePilot 藏宝阁站点的 API Key 中填写 API Token")
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+        if site.get("ua"):
+            headers["User-Agent"] = str(site["ua"])
+        try:
+            response = requests.post(
+                "https://cangbao.ge" + DEFAULT_RULES["cangbao.ge"]["path"],
+                headers=headers, timeout=self.timeout, allow_redirects=False,
+                proxies=self.proxies if site.get("proxy") else None,
+            )
+            if response.status_code in (401, 403):
+                return SignResult("failed", "藏宝阁鉴权失败，请检查站点 API Key 和 Token 权限")
+            if response.status_code == 429:
+                return SignResult("failed", "藏宝阁 API 请求过于频繁，请稍后重试")
+            if response.status_code != 409 and not 200 <= response.status_code < 300:
+                return SignResult("failed", f"藏宝阁签到接口返回 HTTP {response.status_code}")
+            payload = response.json()
+        except (requests.RequestException, ValueError, UnicodeError):
+            return SignResult("failed", "藏宝阁签到请求失败或响应不是有效 JSON")
+
+        # Never include raw API responses or credentials in saved results.
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            details = data if isinstance(data, dict) else {}
+            message = str(payload.get("message") or payload.get("msg") or details.get("message") or "")
+            if (details.get("already_checked_in") is True or payload.get("already_checked_in") is True
+                    or re.search(r"(今天|今日)?已(经)?签到(过)?|already checked in", message, re.I)):
+                return SignResult("already", "藏宝阁今日已签到")
+            flags = [payload.get("success"), payload.get("ok"), details.get("success"), details.get("checked_in")]
+            if (response.status_code != 409 and not payload.get("error") and False not in flags
+                    and (any(flag is True for flag in flags) or "签到成功" in message)):
+                return SignResult("success", "藏宝阁 API 签到成功")
+        return SignResult("failed", "藏宝阁 API 未确认签到成功")
+
     def sign(self, site: Mapping[str, Any], rule: Mapping[str, Any]) -> SignResult:
         import requests
 
+        if rule.get("http_handler") == "cangbao":
+            return self._sign_cangbao(site)
         sky = rule.get("http_handler") == "hdsky" and rule["mode"] in {"image", "trigger_image"}
-        cangbao = rule.get("http_handler") == "cangbao"
-        if rule["mode"] not in {"image", "farm"} and not sky and not cangbao:
+        if rule["mode"] not in {"image", "farm"} and not sky:
             return SignResult("failed", "此签到流程需要浏览器")
         base = str(site.get("url") or "")
-        if cangbao:
-            base = "https://cangbao.ge"
         cookie = str(site.get("cookie") or "")
         if not base or not cookie:
             return SignResult("failed", "站点地址或 Cookie 为空")
@@ -1098,14 +1166,6 @@ class HttpSigner:
                 if site.get("proxy") and self.proxies:
                     session.proxies.update(self.proxies)
                 target = target_url(base, str(rule["path"]))
-                if cangbao:
-                    for attempt in range(2):
-                        response = self._request(session, "GET", target)
-                        if "今天已经签到过了" in response.text:
-                            if attempt:
-                                return SignResult("success", "再次访问已确认签到成功")
-                            return SignResult("already", "今天已经签到过了")
-                    return SignResult("failed", "未确认藏宝阁签到结果，请检查 Cookie 或签到页面")
                 if rule.get("preflight_path"):
                     initial = self._request(session, "GET", target_url(base, str(rule["preflight_path"])))
                     state = classify(initial.text, rule)

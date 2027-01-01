@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.22"
+    plugin_version = "3.0.24"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -209,7 +209,7 @@ class CaptchaSignIn(_PluginBase):
                 {"component": "span", "text": "，在 API Key 区域复制 Token 后填入。"},
             ]},
             row(field("VSelect", "site_ids", "签到站点", items=options, multiple=True, chips=True,
-                      hint="选择后自动显示下方对应站点的设置；显示已保存 Cookie 的站点，以及支持独立登录的猪猪和 YemaPT。", **{"persistent-hint": True})),
+                      hint="选择后自动显示下方对应站点的设置；显示已保存 Cookie 的站点，以及猪猪、YemaPT 和藏宝阁。藏宝阁请在 MoviePilot 站点的 API Key 中填写 API Token。", **{"persistent-hint": True})),
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact",
              "text": "图片验证码优先使用 MP 系统 OCR，失败后 Browserless 兜底；天空支持专用 HTTP/OCR。农场仅直连；猪猪使用 MP 本地浏览器。彩虹岛固定使用加密题库、只点不会，以今天已经签过到了确认完成。"}},
             {"component": "VCardTitle", "text": "站点设置列表"},
@@ -259,7 +259,7 @@ class CaptchaSignIn(_PluginBase):
                 {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [
                     {"component": "div", "props": {"class": "text-body-2 font-weight-medium text-truncate", "title": str(site.name)}, "text": str(site.name)}]},
                 {"component": "VCol", "props": {"cols": 6, "md": 3}, "content": [
-                    field("VSelect", prefix + "mode", "模式", items=[{"title": "新版签到直连", "value": "open_page"}] if cangbao else mode_items, disabled=fixed or piggo or yema, **compact)]},
+                    field("VSelect", prefix + "mode", "模式", items=[{"title": "API 签到（站点 API Key）", "value": "open_page"}] if cangbao else mode_items, disabled=fixed or piggo or yema, **compact)]},
                 {"component": "VCol", "props": {"cols": 6, "md": 2}, "content": [
                     field("VSelect", prefix + "token", "Token", items=token_items,
                           disabled=cangbao or "{{ ['farm', 'local_browser', 'chd'].includes(%smode) }}" % prefix, **compact)]},
@@ -543,21 +543,6 @@ class CaptchaSignIn(_PluginBase):
             info.update(url="https://cangbao.ge", cookie="")
         return info
 
-    @staticmethod
-    def _cangbao_cookie() -> str:
-        try:
-            try:
-                from app.sdk._legacy.cookiecloud import CookieCloudHelper
-            except ImportError:
-                from app.helper.cookiecloud import CookieCloudHelper
-            cookies, _ = CookieCloudHelper().download()
-            cookie = (cookies or {}).get("cangbao.ge") or (cookies or {}).get(".cangbao.ge")
-        except Exception:
-            raise ValueError("藏宝阁 CookieCloud 读取失败，请检查 MoviePilot 同步配置") from None
-        if not isinstance(cookie, str) or not cookie.strip():
-            raise ValueError("CookieCloud 缺少 cangbao.ge 的 Cookie，请登录主站并同步")
-        return cookie.strip()
-
     def _sign_one(self, site: Any, rules: Dict[str, Dict[str, Any]], signer: HybridSigner) -> Dict[str, str]:
         info = self._site_dict(site)
         site_name = str(info.get("name") or info.get("url") or "未知站点")
@@ -567,7 +552,7 @@ class CaptchaSignIn(_PluginBase):
             rule = resolve_rule(info, rules, self._site_options)
             sign_url = target_url(sign_url, str(rule["path"]), rule.get("route_fragment"))
             if rule.get("http_handler") == "cangbao":
-                info["cookie"] = self._cangbao_cookie()
+                info["apikey"] = getattr(site, "apikey", None) or getattr(site, "api_key", None)
             if rule["mode"] == "local_browser" and normalize_host(str(info.get("url") or "")) == "piggo.me":
                 prefix = f"site_{info['id']}_"
                 for key in ("piggo_username", "piggo_password"):
