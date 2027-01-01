@@ -427,7 +427,34 @@ def _browserless_page_state(alias: str) -> str:
     return f"{alias}:evaluate(content:{json.dumps(script)}){{value}}"
 
 
-WHEEL_CHECK = """wheel:evaluate(content:"location.pathname === '/magic-wheel.php' && document.body.innerText.includes('今天的奖励已到账')"){value}"""
+# Both an existing attendance and a fresh submission require the same free draw.
+WHEEL_SCRIPT = r"""(async () => {
+    const onWheel = location.protocol === 'https:' &&
+        ['dstudio.me', 'www.dstudio.me'].includes(location.hostname) &&
+        location.pathname === '/magic-wheel.php';
+    if (!onWheel) return false;
+    let clicked = false;
+    for (let tick = 0; tick <= 48; tick++) {
+        if (document.body.innerText.includes('今天的奖励已到账')) return true;
+        if (!clicked && tick < 16) {
+            const matches = [...document.querySelectorAll(
+                'button, input[type=button], input[type=submit], a, [role=button]'
+            )].filter(el => {
+                const label = el.tagName === 'INPUT' ? el.value : el.innerText;
+                return (label || '').replace(/\s/g, '') === '免费抽一次' &&
+                    el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
+                    !el.closest(':disabled, [aria-disabled=true], [inert], [hidden]');
+            });
+            if (matches.length === 1) {
+                clicked = true;
+                matches[0].click();
+            }
+        }
+        if (tick < 48) await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    return false;
+})()"""
+WHEEL_CHECK = f"wheel:evaluate(content:{json.dumps(WHEEL_SCRIPT, ensure_ascii=False)}){{value}}"
 
 
 def wheel_result(data: Mapping[str, Any], navigation: str, status: str) -> SignResult:
