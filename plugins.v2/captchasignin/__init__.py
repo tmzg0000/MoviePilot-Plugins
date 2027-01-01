@@ -34,7 +34,7 @@ class CaptchaSignIn(_PluginBase):
     plugin_name = "验证码站点签到"
     plugin_desc = "密码解锁后启用；支持图片验证码、农场直连与彩虹岛加密题库签到。"
     plugin_icon = "signin.png"
-    plugin_version = "3.0.24"
+    plugin_version = "3.0.25"
     plugin_author = "tmzg0000"
     author_url = ""
     plugin_config_prefix = "captchasignin_"
@@ -593,7 +593,12 @@ class CaptchaSignIn(_PluginBase):
                 daily_state[state_key] = result
         self.save_data("state_" + today, daily_state)
         if notify:
-            summary = "\n".join("%s：%s - %s" % (item["site"], item["status"], item["message"]) for item in results)
+            summary = "\n".join(
+                f"{item['site']}：{item['message']}"
+                if item["status"] == "success" and item.get("url") == "https://cangbao.ge/api/checkin"
+                else "%s：%s - %s" % (item["site"], item["status"], item["message"])
+                for item in results
+            )
             self.post_message(mtype=NotificationType.SiteMessage, title="验证码站点签到", text=summary)
 
     def stop_service(self) -> None:

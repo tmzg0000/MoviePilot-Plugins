@@ -1141,7 +1141,13 @@ class HttpSigner:
             flags = [payload.get("success"), payload.get("ok"), details.get("success"), details.get("checked_in")]
             if (response.status_code != 409 and not payload.get("error") and False not in flags
                     and (any(flag is True for flag in flags) or "签到成功" in message)):
-                return SignResult("success", "藏宝阁 API 签到成功")
+                parts = ["签到成功"]
+                bonus, streak = details.get("bonus"), details.get("streak")
+                if type(bonus) in (int, float) and 0 <= bonus < float("inf"):
+                    parts.append(f"获得 {bonus} 魔力")
+                if type(streak) is int and streak >= 0:
+                    parts.append(f"连续签到 {streak} 天")
+                return SignResult("success", "，".join(parts))
         return SignResult("failed", "藏宝阁 API 未确认签到成功")
 
     def sign(self, site: Mapping[str, Any], rule: Mapping[str, Any]) -> SignResult:
